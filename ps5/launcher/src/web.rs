@@ -681,7 +681,7 @@ fn append_capped(
         return;
     };
     let mut data = Vec::new();
-    if f.by_ref().take(max_bytes as u64).read_to_end(&mut data).is_err() {
+    if std::io::Read::by_ref(&mut f).take(max_bytes as u64).read_to_end(&mut data).is_err() {
         return;
     }
     if zip.start_file(name, opts).is_ok() {

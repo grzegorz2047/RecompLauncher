@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -904,7 +904,7 @@ pub fn restore_backup_zip(zip_path: &Path, install_dir: &Path) -> Result<usize, 
         if entry.is_dir() {
             continue;
         }
-        let Some(enclosed) = entry.enclosed_name().map(Path::to_path_buf) else {
+        let Some(enclosed) = entry.enclosed_name() else {
             continue;
         };
         let rel = enclosed

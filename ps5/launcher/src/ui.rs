@@ -961,21 +961,29 @@ mod win_ui {
             match rel {
                 0 => {
                     // Executable picker
-                    let exes = &self.games[self.detail_game_idx].available_exes;
-                    if exes.len() > 1 {
-                        let cur = exes
-                            .iter()
-                            .position(|e| e == &self.games[self.detail_game_idx].executable_rel)
-                            .unwrap_or(0);
-                        let next = if delta > 0 {
-                            (cur + 1) % exes.len()
-                        } else if cur == 0 {
-                            exes.len() - 1
+                    let next_exe = {
+                        let gcur = &self.games[self.detail_game_idx];
+                        if gcur.available_exes.len() > 1 {
+                            let cur = gcur
+                                .available_exes
+                                .iter()
+                                .position(|e| e == &gcur.executable_rel)
+                                .unwrap_or(0);
+                            let next = if delta > 0 {
+                                (cur + 1) % gcur.available_exes.len()
+                            } else if cur == 0 {
+                                gcur.available_exes.len() - 1
+                            } else {
+                                cur - 1
+                            };
+                            Some(gcur.available_exes[next].clone())
                         } else {
-                            cur - 1
-                        };
+                            None
+                        }
+                    };
+                    if let Some(exe_rel) = next_exe {
                         let gmut = &mut self.games[self.detail_game_idx];
-                        gmut.executable_rel = exes[next].clone();
+                        gmut.executable_rel = exe_rel;
                         gmut.pe_info = handoff::inspect_pe(&gmut.exe_path());
                         gmut.discovered_local = false;
                         let _ = library::upsert_installed_game(gmut.clone());
@@ -1199,16 +1207,18 @@ mod win_ui {
                 }
                 needs_redraw = true;
             }
-            if let Some(w) = &self.web {
-                if w.take_dirty() {
-                    self.reload_library();
-                    needs_redraw = true;
-                }
-                if w.take_restart_requested() {
-                    self.should_quit = true;
-                    unsafe { DestroyWindow(hwnd) };
-                    return false;
-                }
+            let (web_dirty, web_restart) = match &self.web {
+                Some(w) => (w.take_dirty(), w.take_restart_requested()),
+                None => (false, false),
+            };
+            if web_dirty {
+                self.reload_library();
+                needs_redraw = true;
+            }
+            if web_restart {
+                self.should_quit = true;
+                unsafe { DestroyWindow(hwnd) };
+                return false;
             }
 
             self.poll_ticks = self.poll_ticks.wrapping_add(1);

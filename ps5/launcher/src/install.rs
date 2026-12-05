@@ -325,7 +325,7 @@ pub fn extract_archive_in_process(archive: &Path, dest: &Path) -> Result<(), Str
         let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid ZIP: {e}"))?;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).map_err(|e| format!("ZIP entry error: {e}"))?;
-            let Some(rel) = entry.enclosed_name().map(Path::to_path_buf) else {
+            let Some(rel) = entry.enclosed_name() else {
                 continue;
             };
             let target = safe_join(dest, &rel)?;
