@@ -34,6 +34,32 @@ pub fn is_ps5_runnable_programs(candidates: &[String]) -> bool {
     candidates.iter().any(|raw| is_single_process_win_exe(raw))
 }
 
+/// Returns true if a manifest `prepare` step can run inside PS5's single-process Wine runtime
+/// (not a C++ source compiler / toolchain builder that spawns clang/cmake/ninja/python/batch).
+pub fn is_ps5_runnable_prepare(candidates: &[String], label: &str) -> bool {
+    if !is_ps5_runnable_programs(candidates) {
+        return false;
+    }
+    let lbl = label.to_ascii_lowercase();
+    for marker in [
+        "building ",
+        "builds the",
+        "recompiling",
+        "compiling ",
+        "compiler",
+        "build tools",
+        "game code",
+        "its code",
+        "code is compiled",
+        "compiles once",
+    ] {
+        if lbl.contains(marker) {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_single_process_win_exe(raw: &str) -> bool {
     let base = raw
         .trim()
@@ -45,6 +71,8 @@ fn is_single_process_win_exe(raw: &str) -> bool {
         return false;
     }
     if base.contains("ps2x_build")
+        || base.contains("builder")
+        || base.contains("recompiler")
         || base.starts_with("python")
         || matches!(
             base.as_str(),
@@ -219,8 +247,10 @@ impl CatalogApp {
         let Some(launcher) = &self.launcher else {
             return Ps5Compat::Ps5Ready;
         };
-        if let Some(prep_progs) = extract_program_list(launcher.get("prepare")) {
-            if !prep_progs.is_empty() && !is_ps5_runnable_programs(&prep_progs) {
+        if let Some(prep) = launcher.get("prepare") {
+            let prep_progs = extract_program_list(Some(prep)).unwrap_or_default();
+            let prep_label = prep.get("label").and_then(Value::as_str).unwrap_or("");
+            if !prep_progs.is_empty() && !is_ps5_runnable_prepare(&prep_progs, prep_label) {
                 return Ps5Compat::NeedsPcSetup;
             }
         }
@@ -832,6 +862,20 @@ mod tests {
             "start": { "program": ["game.exe"] }
         }));
         assert_eq!(py_prep.ps5_compat(), Ps5Compat::NeedsPcSetup);
+
+        let mut heylisten = CatalogApp::default();
+        heylisten.launcher = Some(serde_json::json!({
+            "prepare": { "program": ["HeyListenBuilder.exe"], "label": "Building the game from your copy (30 to 60 minutes)" },
+            "start": { "program": ["HeyListenBuilder-Setup.exe"] }
+        }));
+        assert_eq!(heylisten.ps5_compat(), Ps5Compat::NeedsPcSetup);
+
+        let mut asset_prep = CatalogApp::default();
+        asset_prep.launcher = Some(serde_json::json!({
+            "prepare": { "program": ["skate3.exe"], "label": "Game files from your disc" },
+            "start": { "program": ["skate3.exe"] }
+        }));
+        assert_eq!(asset_prep.ps5_compat(), Ps5Compat::Ps5Ready);
 
         standalone.launcher = Some(serde_json::json!({
             "game": { "kind": "iso" },

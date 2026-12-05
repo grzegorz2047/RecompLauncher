@@ -119,7 +119,7 @@ impl InstalledGame {
         }
         if let Some(prep) = self.prepare_step() {
             if !prep.program.is_empty()
-                && !crate::catalog::is_ps5_runnable_programs(&prep.program)
+                && !crate::catalog::is_ps5_runnable_prepare(&prep.program, &prep.label)
                 && !self.is_prepare_done()
             {
                 return true;
@@ -164,7 +164,7 @@ impl InstalledGame {
         let Some(prep) = self.prepare_step() else {
             return false;
         };
-        if prep.program.is_empty() || !crate::catalog::is_ps5_runnable_programs(&prep.program) {
+        if prep.program.is_empty() || !crate::catalog::is_ps5_runnable_prepare(&prep.program, &prep.label) {
             return false;
         }
         !self.needs_pc_build() && !self.needs_setup() && !self.is_prepare_done()

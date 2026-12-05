@@ -2118,26 +2118,35 @@ mod win_ui {
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        // Active download progress banner (visible across all screens)
+        // Active download / extraction progress banner (visible across all screens)
         let mut top_y = 106;
         let prog = app.installer.snapshot();
         if prog.active {
             round_card(dc, 44, top_y, w - 88, 60, 10, rgb(22, 42, 48), th.mint);
-            let pct = if prog.total_bytes > 0 {
-                ((prog.done_bytes as f64 / prog.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as i32
-            } else {
-                0
-            };
+            let bar_w = w - 132;
             let spd = if prog.speed_bps > 1024.0 {
                 format!(" · {:.1} MiB/s", prog.speed_bps / (1024.0 * 1024.0))
             } else {
                 String::new()
             };
-            let line = format!("{} — {} ({pct}%{spd})", prog.app_name, prog.stage);
-            draw_text(dc, fonts.bold, &line, 66, top_y + 7, w - 132, 26, th.snow, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            fill_rect_rgb(dc, 66, top_y + 40, w - 132, 10, th.bg);
-            let fill_w = ((w - 132) * pct / 100).max(8);
-            fill_rect_rgb(dc, 66, top_y + 40, fill_w, 10, th.mint);
+            let line = if prog.total_bytes > 0 {
+                let pct = ((prog.done_bytes as f64 / prog.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as i32;
+                format!("{} — {} ({pct}%{spd})", prog.app_name, prog.stage)
+            } else {
+                format!("{} — {}", prog.app_name, prog.stage)
+            };
+            draw_text(dc, fonts.bold, &line, 66, top_y + 7, bar_w, 26, th.snow, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            fill_rect_rgb(dc, 66, top_y + 40, bar_w, 10, th.bg);
+            if prog.total_bytes > 0 {
+                let pct = ((prog.done_bytes as f64 / prog.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as i32;
+                let fill_w = (bar_w * pct / 100).max(8);
+                fill_rect_rgb(dc, 66, top_y + 40, fill_w, 10, th.mint);
+            } else {
+                // Indeterminate animated slider while verifying/unpacking .7z/finalizing
+                let seg_w = (bar_w / 4).max(80);
+                let phase = ((app.poll_ticks as i32 * 14) % (bar_w - seg_w).max(1)).max(0);
+                fill_rect_rgb(dc, 66 + phase, top_y + 40, seg_w, 10, th.cyan);
+            }
             top_y += 72;
         }
 

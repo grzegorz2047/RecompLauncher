@@ -153,7 +153,12 @@ fn run_install_pipeline(
     };
 
     if let Some(expected) = &dl.expected_sha256 {
-        set_stage(state, "Verifying SHA-256...");
+        if let Ok(mut st) = state.lock() {
+            st.stage = "Verifying SHA-256...".into();
+            st.done_bytes = 0;
+            st.total_bytes = 0;
+            st.speed_bps = 0.0;
+        }
         if !actual_sha.eq_ignore_ascii_case(expected) {
             let _ = fs::remove_dir_all(&temp_dir);
             return Err(format!(
@@ -171,8 +176,13 @@ fn run_install_pipeline(
 
     let extract_dir = temp_dir.join("extracted");
     fs::create_dir_all(&extract_dir).map_err(|e| format!("Mkdir extract failed: {e}"))?;
-    set_stage(state, format!("Extracting {}...", dl.filename));
-    if let Err(e) = extract_archive_in_process(&archive_path, &extract_dir) {
+    if let Ok(mut st) = state.lock() {
+        st.stage = format!("Extracting {}...", dl.filename);
+        st.done_bytes = 0;
+        st.total_bytes = 0;
+        st.speed_bps = 0.0;
+    }
+    if let Err(e) = extract_archive_with_progress(&archive_path, &extract_dir, Some(state), Some(cancel)) {
         let _ = fs::remove_dir_all(&temp_dir);
         return Err(e);
     }
@@ -191,7 +201,12 @@ fn run_install_pipeline(
         }
     }
 
-    set_stage(state, "Finalizing installation...");
+    if let Ok(mut st) = state.lock() {
+        st.stage = "Finalizing installation...".into();
+        st.done_bytes = 0;
+        st.total_bytes = 0;
+        st.speed_bps = 0.0;
+    }
     merge_or_move_dir(&extract_dir, &final_dir)?;
     let _ = fs::remove_dir_all(&temp_dir);
 
@@ -317,15 +332,53 @@ fn pump_response(
 
 /// Safe pure-Rust extraction supporting `.zip`, `.7z`, `.tar.gz`, `.tar.xz`, `.tar.zst`, and `.exe`.
 pub fn extract_archive_in_process(archive: &Path, dest: &Path) -> Result<(), String> {
+    extract_archive_with_progress(archive, dest, None, None)
+}
+
+fn copy_buffered<R: Read, W: Write>(reader: &mut R, writer: &mut W, buf: &mut [u8]) -> io::Result<u64> {
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    Ok(total)
+}
+
+/// Fast buffered pure-Rust extraction with live per-file progress reporting and cancellation support.
+pub fn extract_archive_with_progress(
+    archive: &Path,
+    dest: &Path,
+    state: Option<&Arc<Mutex<InstallProgress>>>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<(), String> {
     let name = archive
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
+    let mut copy_buf = vec![0u8; 512 * 1024];
+
     if name.ends_with(".zip") {
         let file = File::open(archive).map_err(|e| format!("Open ZIP failed: {e}"))?;
-        let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid ZIP: {e}"))?;
-        for i in 0..zip.len() {
+        let reader = BufReader::with_capacity(256 * 1024, file);
+        let mut zip = ZipArchive::new(reader).map_err(|e| format!("Invalid ZIP: {e}"))?;
+        let total_entries = zip.len();
+        if let Some(st_arc) = state {
+            if let Ok(mut st) = st_arc.lock() {
+                st.done_bytes = 0;
+                st.total_bytes = total_entries as u64;
+                st.speed_bps = 0.0;
+            }
+        }
+        let mut last_ui = Instant::now();
+        for i in 0..total_entries {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("Cancelled by user".into());
+            }
             let mut entry = zip.by_index(i).map_err(|e| format!("ZIP entry error: {e}"))?;
             let Some(rel) = entry.enclosed_name() else {
                 continue;
@@ -338,7 +391,18 @@ pub fn extract_archive_in_process(archive: &Path, dest: &Path) -> Result<(), Str
                     fs::create_dir_all(p).map_err(|e| format!("Mkdir failed: {e}"))?;
                 }
                 let mut out = File::create(&target).map_err(|e| format!("Create file failed: {e}"))?;
-                io::copy(&mut entry, &mut out).map_err(|e| format!("Extract ZIP entry failed: {e}"))?;
+                copy_buffered(&mut entry, &mut out, &mut copy_buf)
+                    .map_err(|e| format!("Extract ZIP entry failed: {e}"))?;
+            }
+            if let Some(st_arc) = state {
+                if i + 1 == total_entries || last_ui.elapsed() >= Duration::from_millis(120) {
+                    last_ui = Instant::now();
+                    if let Ok(mut st) = st_arc.lock() {
+                        st.done_bytes = (i + 1) as u64;
+                        st.total_bytes = total_entries as u64;
+                        st.stage = format!("Extracting files ({}/{})", i + 1, total_entries);
+                    }
+                }
             }
         }
         Ok(())
@@ -347,19 +411,19 @@ pub fn extract_archive_in_process(archive: &Path, dest: &Path) -> Result<(), Str
             .map_err(|e| format!("7z extraction failed: {e}"))
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         let f = File::open(archive).map_err(|e| format!("Open tar.gz failed: {e}"))?;
-        unpack_tar_safely(GzDecoder::new(BufReader::new(f)), dest)
+        unpack_tar_safely(GzDecoder::new(BufReader::with_capacity(256 * 1024, f)), dest, state, cancel, &mut copy_buf)
     } else if name.ends_with(".tar.zst") || name.ends_with(".tzst") {
         let f = File::open(archive).map_err(|e| format!("Open tar.zst failed: {e}"))?;
-        let dec = zstd::stream::read::Decoder::new(BufReader::new(f))
+        let dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(256 * 1024, f))
             .map_err(|e| format!("Zstd init failed: {e}"))?;
-        unpack_tar_safely(dec, dest)
+        unpack_tar_safely(dec, dest, state, cancel, &mut copy_buf)
     } else if name.ends_with(".tar.xz") || name.ends_with(".txz") {
         let f = File::open(archive).map_err(|e| format!("Open tar.xz failed: {e}"))?;
-        let mut reader = BufReader::new(f);
+        let mut reader = BufReader::with_capacity(256 * 1024, f);
         let mut decoded = Vec::new();
         lzma_rs::xz_decompress(&mut reader, &mut decoded)
             .map_err(|e| format!("XZ decompress failed: {e}"))?;
-        unpack_tar_safely(io::Cursor::new(decoded), dest)
+        unpack_tar_safely(io::Cursor::new(decoded), dest, state, cancel, &mut copy_buf)
     } else if name.ends_with(".exe") {
         let fname = archive.file_name().ok_or("Missing exe filename")?;
         fs::copy(archive, dest.join(fname)).map_err(|e| format!("Copy exe failed: {e}"))?;
@@ -369,10 +433,21 @@ pub fn extract_archive_in_process(archive: &Path, dest: &Path) -> Result<(), Str
     }
 }
 
-fn unpack_tar_safely<R: Read>(reader: R, dest: &Path) -> Result<(), String> {
+fn unpack_tar_safely<R: Read>(
+    reader: R,
+    dest: &Path,
+    state: Option<&Arc<Mutex<InstallProgress>>>,
+    cancel: Option<&Arc<AtomicBool>>,
+    copy_buf: &mut [u8],
+) -> Result<(), String> {
     let mut ar = tar::Archive::new(reader);
     let entries = ar.entries().map_err(|e| format!("Read TAR failed: {e}"))?;
+    let mut count = 0usize;
+    let mut last_ui = Instant::now();
     for entry in entries {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Cancelled by user".into());
+        }
         let mut entry = entry.map_err(|e| format!("TAR entry failed: {e}"))?;
         let rel = entry.path().map_err(|e| format!("TAR path failed: {e}"))?.into_owned();
         let target = safe_join(dest, &rel)?;
@@ -384,7 +459,17 @@ fn unpack_tar_safely<R: Read>(reader: R, dest: &Path) -> Result<(), String> {
                 fs::create_dir_all(p).map_err(|e| format!("Mkdir failed: {e}"))?;
             }
             let mut out = File::create(&target).map_err(|e| format!("Create file failed: {e}"))?;
-            io::copy(&mut entry, &mut out).map_err(|e| format!("Extract TAR file failed: {e}"))?;
+            copy_buffered(&mut entry, &mut out, copy_buf)
+                .map_err(|e| format!("Extract TAR file failed: {e}"))?;
+            count += 1;
+            if let Some(st_arc) = state {
+                if last_ui.elapsed() >= Duration::from_millis(120) {
+                    last_ui = Instant::now();
+                    if let Ok(mut st) = st_arc.lock() {
+                        st.stage = format!("Extracting files ({count})...");
+                    }
+                }
+            }
         }
     }
     Ok(())
