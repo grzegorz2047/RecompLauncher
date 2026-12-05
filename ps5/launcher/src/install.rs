@@ -31,6 +31,7 @@ pub struct InstallProgress {
     pub finished: bool,
     pub error: Option<String>,
     pub installed_version: Option<String>,
+    pub completion_note: String,
 }
 
 #[derive(Clone, Default)]
@@ -64,10 +65,21 @@ impl InstallManager {
         install_root: PathBuf,
         auto_backup: bool,
     ) -> Result<(), String> {
+        self.start_install_with_autolink(app, install_root, auto_backup, None)
+    }
+
+    /// Launch a background download + extract + optional automatic local game-copy/keys linking job.
+    pub fn start_install_with_autolink(
+        &self,
+        app: CatalogApp,
+        install_root: PathBuf,
+        auto_backup: bool,
+        autolink: Option<(PathBuf, Option<PathBuf>)>,
+    ) -> Result<(), String> {
         {
             let mut st = self.state.lock().map_err(|_| "lock poisoned")?;
             if st.active {
-                return Err(format!("Already installing {}", st.app_name));
+                return Err(format!("Already busy with {}", st.app_name));
             }
             *st = InstallProgress {
                 app_id: app.id.clone(),
@@ -80,6 +92,7 @@ impl InstallManager {
                 finished: false,
                 error: None,
                 installed_version: None,
+                completion_note: String::new(),
             };
         }
         self.cancel.store(false, Ordering::Release);
@@ -89,14 +102,172 @@ impl InstallManager {
         let done_flag = Arc::clone(&self.completed_dirty);
 
         thread::spawn(move || {
-            let outcome = run_install_pipeline(&app, &install_root, auto_backup, &state, &cancel);
+            let outcome = run_install_pipeline(&app, &install_root, auto_backup, autolink, &state, &cancel);
             if let Ok(mut st) = state.lock() {
                 st.active = false;
                 st.finished = true;
                 match outcome {
-                    Ok(ver) => {
+                    Ok((ver, note)) => {
                         st.stage = format!("Installed {ver}");
                         st.installed_version = Some(ver);
+                        st.completion_note = note;
+                        st.error = None;
+                    }
+                    Err(e) => {
+                        st.stage = "Failed".into();
+                        st.error = Some(e);
+                    }
+                }
+            }
+            done_flag.store(true, Ordering::Release);
+        });
+        Ok(())
+    }
+
+    /// Run a single setup-input placement (copy / hard-link / ISO9660 / XDVDFS unpack / CRC32) on a background thread.
+    pub fn start_place_input(
+        &self,
+        mut game: InstalledGame,
+        input: library::SetupInput,
+        source: PathBuf,
+    ) -> Result<(), String> {
+        {
+            let mut st = self.state.lock().map_err(|_| "lock poisoned")?;
+            if st.active {
+                return Err(format!("Already busy with {}", st.app_name));
+            }
+            *st = InstallProgress {
+                app_id: game.id.clone(),
+                app_name: game.name.clone(),
+                stage: "Preparing file copy...".into(),
+                done_bytes: 0,
+                total_bytes: 0,
+                speed_bps: 0.0,
+                active: true,
+                finished: false,
+                error: None,
+                installed_version: None,
+                completion_note: String::new(),
+            };
+        }
+        self.cancel.store(false, Ordering::Release);
+        let state = Arc::clone(&self.state);
+        let cancel = Arc::clone(&self.cancel);
+        let done_flag = Arc::clone(&self.completed_dirty);
+
+        thread::spawn(move || {
+            let started = Instant::now();
+            let mut last_ui = Instant::now();
+            let res = library::place_setup_input_with_progress(&mut game, &input, &source, |stage, done, total| {
+                if cancel.load(Ordering::Acquire) {
+                    return false;
+                }
+                if last_ui.elapsed() >= Duration::from_millis(120) || done == total {
+                    last_ui = Instant::now();
+                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                    if let Ok(mut st) = state.lock() {
+                        st.stage = stage.to_owned();
+                        st.done_bytes = done;
+                        st.total_bytes = total;
+                        st.speed_bps = if done > 0 { done as f64 / elapsed } else { 0.0 };
+                    }
+                }
+                true
+            });
+            let note = match res {
+                Ok(outcome) => {
+                    game.discovered_local = false;
+                    let _ = library::upsert_installed_game(game);
+                    if let Some(bytes) = outcome.unpacked_bytes {
+                        Ok(format!("Unpacked disc ({})", config::format_bytes_human(bytes)))
+                    } else if let (Some(crc), Some(true)) = (outcome.crc32_hex.as_ref(), outcome.crc_verified) {
+                        Ok(format!("Verified CRC32 {crc}"))
+                    } else {
+                        Ok(format!("Linked {}", outcome.destination.display()))
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            if let Ok(mut st) = state.lock() {
+                st.active = false;
+                st.finished = true;
+                match note {
+                    Ok(msg) => {
+                        st.completion_note = msg;
+                        st.error = None;
+                    }
+                    Err(e) => {
+                        st.stage = "Failed".into();
+                        st.error = Some(e);
+                    }
+                }
+            }
+            done_flag.store(true, Ordering::Release);
+        });
+        Ok(())
+    }
+
+    /// Auto-link detected local copy + optional `prod.keys` into an already-installed game on a background thread.
+    pub fn start_auto_link(
+        &self,
+        mut game: InstalledGame,
+        copy: PathBuf,
+        keys: Option<PathBuf>,
+    ) -> Result<(), String> {
+        {
+            let mut st = self.state.lock().map_err(|_| "lock poisoned")?;
+            if st.active {
+                return Err(format!("Already busy with {}", st.app_name));
+            }
+            *st = InstallProgress {
+                app_id: game.id.clone(),
+                app_name: game.name.clone(),
+                stage: "Linking game files...".into(),
+                done_bytes: 0,
+                total_bytes: 0,
+                speed_bps: 0.0,
+                active: true,
+                finished: false,
+                error: None,
+                installed_version: None,
+                completion_note: String::new(),
+            };
+        }
+        self.cancel.store(false, Ordering::Release);
+        let state = Arc::clone(&self.state);
+        let cancel = Arc::clone(&self.cancel);
+        let done_flag = Arc::clone(&self.completed_dirty);
+
+        thread::spawn(move || {
+            let started = Instant::now();
+            let mut last_ui = Instant::now();
+            let res = library::auto_link_game_inputs_with_progress(
+                &mut game,
+                Some(&copy),
+                keys.as_deref(),
+                |stage, done, total| {
+                    if cancel.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    if last_ui.elapsed() >= Duration::from_millis(120) || done == total {
+                        last_ui = Instant::now();
+                        let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                        if let Ok(mut st) = state.lock() {
+                            st.stage = stage.to_owned();
+                            st.done_bytes = done;
+                            st.total_bytes = total;
+                            st.speed_bps = if done > 0 { done as f64 / elapsed } else { 0.0 };
+                        }
+                    }
+                    true
+                },
+            );
+            if let Ok(mut st) = state.lock() {
+                st.active = false;
+                st.finished = true;
+                match res {
+                    Ok(notes) => {
+                        st.completion_note = notes.join(", ");
                         st.error = None;
                     }
                     Err(e) => {
@@ -121,9 +292,10 @@ fn run_install_pipeline(
     app: &CatalogApp,
     install_root: &Path,
     auto_backup: bool,
+    autolink: Option<(PathBuf, Option<PathBuf>)>,
     state: &Arc<Mutex<InstallProgress>>,
     cancel: &Arc<AtomicBool>,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     set_stage(state, "Resolving latest Windows release...");
     let dl = catalog::resolve_windows_download(app)?;
     if cancel.load(Ordering::Acquire) {
@@ -221,7 +393,7 @@ fn run_install_pipeline(
         .or_else(|| exes.first().cloned())
         .unwrap_or_default();
 
-    let installed = InstalledGame {
+    let mut installed = InstalledGame {
         id: app.id.clone(),
         name: app.display_name().to_owned(),
         origin: app.origin.clone(),
@@ -245,8 +417,46 @@ fn run_install_pipeline(
         available_exes: exes,
         manifest,
     };
-    library::upsert_from_installer(installed).map_err(|e| format!("Save DB failed: {e}"))?;
-    Ok(dl.version)
+    library::upsert_from_installer(installed.clone()).map_err(|e| format!("Save DB failed: {e}"))?;
+
+    // If a matched local game copy was passed and this game isn't a PC compiler, link/copy it HERE
+    // on the background worker thread (with live streaming progress) so the UI thread NEVER blocks!
+    let mut linked_note = String::new();
+    if let Some((cp, kp)) = autolink {
+        if !installed.needs_pc_build() {
+            let started = Instant::now();
+            let mut last_ui = Instant::now();
+            match library::auto_link_game_inputs_with_progress(
+                &mut installed,
+                Some(&cp),
+                kp.as_deref(),
+                |stage, done, total| {
+                    if cancel.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    if last_ui.elapsed() >= Duration::from_millis(120) || done == total {
+                        last_ui = Instant::now();
+                        let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                        if let Ok(mut st) = state.lock() {
+                            st.stage = stage.to_owned();
+                            st.done_bytes = done;
+                            st.total_bytes = total;
+                            st.speed_bps = if done > 0 { done as f64 / elapsed } else { 0.0 };
+                        }
+                    }
+                    true
+                },
+            ) {
+                Ok(notes) => linked_note = notes.join(", "),
+                Err(_) if cancel.load(Ordering::Acquire) => {
+                    linked_note = "File copy cancelled".into();
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    Ok((dl.version, linked_note))
 }
 
 fn stream_download(

@@ -274,7 +274,6 @@ mod win_ui {
         my_files_filtered: Vec<usize>,
         my_files_filter: CompatFilter,
         my_files_idx: usize,
-        pending_autolink: Option<(String, PathBuf, Option<PathBuf>)>,
 
         // Full-screen diagnostic / PC-compiler explanation modal (never a silent return to menu!)
         diag_modal: Option<DiagnosticModal>,
@@ -404,7 +403,6 @@ mod win_ui {
                 my_files_filtered: Vec::new(),
                 my_files_filter: CompatFilter::NoPcCompilers,
                 my_files_idx: 0,
-                pending_autolink: None,
                 diag_modal: initial_modal,
                 wizard_game_idx: 0,
                 wizard_row: 0,
@@ -813,34 +811,14 @@ mod win_ui {
 
         fn place_input_and_report(&mut self, game_idx: usize, inp_id: &str, src: &Path) {
             let lang = self.lang();
-            if let Some(g) = self.games.get_mut(game_idx) {
+            if let Some(g) = self.games.get(game_idx).cloned() {
                 if let Some(inp) = g.setup_inputs().into_iter().find(|i| i.id == inp_id) {
-                    match library::place_setup_input(g, &inp, src) {
-                        Ok(outcome) => {
-                            g.discovered_local = false;
-                            let _ = library::upsert_installed_game(g.clone());
-                            if let Some(bytes) = outcome.unpacked_bytes {
-                                let human = config::format_bytes_human(bytes);
-                                self.status_msg = match lang {
-                                    Lang::Pl => format!("Rozpakowano obraz plyty ({human})! Gotowe."),
-                                    _ => format!("Unpacked disc image ({human}) directly on PS5!"),
-                                };
-                            } else {
-                                self.status_msg = match (outcome.crc32_hex, outcome.crc_verified) {
-                                    (Some(crc), Some(true)) => match lang {
-                                        Lang::Pl => format!("Plik skopiowany i zweryfikowany (CRC32 {crc})!"),
-                                        _ => format!("Placed & verified CRC32 {crc}!"),
-                                    },
-                                    (Some(crc), Some(false)) => match lang {
-                                        Lang::Pl => format!("Skopiowano (CRC32 {crc} rozni sie od znanej sumy)."),
-                                        _ => format!("Placed (CRC32 {crc} differs from known dumps)."),
-                                    },
-                                    _ => match lang {
-                                        Lang::Pl => format!("Plik dodany: {}", outcome.destination.display()),
-                                        _ => format!("Placed at {}", outcome.destination.display()),
-                                    },
-                                };
-                            }
+                    match self.installer.start_place_input(g, inp, src.to_path_buf()) {
+                        Ok(()) => {
+                            self.status_msg = match lang {
+                                Lang::Pl => "Kopiowanie / rozpakowywanie pliku gry w tle (L2+R2 aby anulowac)...".into(),
+                                _ => "Copying / unpacking game file in background (L2+R2 to cancel)...".into(),
+                            };
                         }
                         Err(e) => self.status_msg = e,
                     }
@@ -1096,18 +1074,27 @@ mod win_ui {
                 let m = self.detected_matches[self.my_files_filtered[self.my_files_idx]].clone();
                 let app = self.catalog_items[m.app_idx].clone();
                 if let Some(lib_pos) = self.is_installed_app(&app.id) {
-                    let notes = if let Some(g) = self.games.get_mut(lib_pos) {
-                        library::auto_link_game_inputs(g, Some(&m.matched_copy), m.matched_keys.as_deref())
-                    } else {
-                        Vec::new()
-                    };
-                    if !notes.is_empty() {
-                        self.status_msg = notes.join(" · ");
+                    if self.games[lib_pos].needs_pc_build() {
+                        self.open_pc_only_modal(lib_pos);
+                        return;
+                    }
+                    if self.games[lib_pos].needs_setup() {
+                        if let Err(e) = self.installer.start_auto_link(
+                            self.games[lib_pos].clone(),
+                            m.matched_copy.clone(),
+                            m.matched_keys.clone(),
+                        ) {
+                            self.status_msg = e;
+                        } else {
+                            self.status_msg = match self.lang() {
+                                Lang::Pl => format!("Podlaczanie {} w tle (L2+R2 aby anulowac)...", m.matched_copy_name),
+                                _ => format!("Linking {} in background (L2+R2 to cancel)...", m.matched_copy_name),
+                            };
+                        }
+                        return;
                     }
                     self.lib_idx = lib_pos;
-                    if !self.games[lib_pos].needs_pc_build()
-                        && (self.games[lib_pos].needs_setup() || self.games[lib_pos].needs_prepare())
-                    {
+                    if self.games[lib_pos].needs_prepare() {
                         self.open_setup_wizard(lib_pos);
                     } else {
                         self.tab = Tab::Library;
@@ -1116,16 +1103,16 @@ mod win_ui {
                 }
                 if self.installer.is_busy() {
                     self.status_msg = match self.lang() {
-                        Lang::Pl => "Trwa juz pobieranie innej gry.".into(),
-                        _ => "An installation is already in progress.".into(),
+                        Lang::Pl => "Trwa juz pobieranie lub kopiowanie pliku (L2+R2 aby anulowac).".into(),
+                        _ => "A download or file copy is already in progress (L2+R2 to cancel).".into(),
                     };
                     return;
                 }
-                self.pending_autolink = Some((app.id.clone(), m.matched_copy.clone(), m.matched_keys.clone()));
-                match self.installer.start_install(
+                match self.installer.start_install_with_autolink(
                     app.clone(),
                     PathBuf::from(&self.ui.install_root),
                     self.ui.auto_backup_saves,
+                    Some((m.matched_copy.clone(), m.matched_keys.clone())),
                 ) {
                     Ok(()) => {
                         self.status_msg = match self.lang() {
@@ -1133,10 +1120,7 @@ mod win_ui {
                             _ => format!("Installing {} (will auto-link {})...", app.display_name(), m.matched_copy_name),
                         };
                     }
-                    Err(e) => {
-                        self.pending_autolink = None;
-                        self.status_msg = e;
-                    }
+                    Err(e) => self.status_msg = e,
                 }
             }
         }
@@ -1312,10 +1296,16 @@ mod win_ui {
                     };
                     return;
                 }
-                match self.installer.start_install(
+                let auto_match = self.detected_matches.iter().find(|m| {
+                    self.catalog_items
+                        .get(m.app_idx)
+                        .is_some_and(|a| a.id.eq_ignore_ascii_case(&app.id))
+                }).map(|m| (m.matched_copy.clone(), m.matched_keys.clone()));
+                match self.installer.start_install_with_autolink(
                     app.clone(),
                     PathBuf::from(&self.ui.install_root),
                     self.ui.auto_backup_saves,
+                    auto_match,
                 ) {
                     Ok(()) => {
                         self.status_msg = match self.lang() {
@@ -1888,54 +1878,34 @@ mod win_ui {
             if self.installer.take_completed() {
                 let snap = self.installer.snapshot();
                 if let Some(err) = snap.error {
-                    self.pending_autolink = None;
-                    self.status_msg = format!("Install failed ({}): {err}", snap.app_name);
+                    self.status_msg = format!("{} — {err}", snap.app_name);
                 } else {
                     self.reload_library();
+                    let note_suffix = if snap.completion_note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", snap.completion_note)
+                    };
                     if let Some(pos) = self.is_installed_app(&snap.app_id) {
                         self.lib_idx = pos;
-                        // Automatically link detected local game copy + prod.keys if matched!
-                        let auto_pair = match self.pending_autolink.take() {
-                            Some((id, cp, kp)) if id.eq_ignore_ascii_case(&snap.app_id) => Some((cp, kp)),
-                            _ => self.detected_matches.iter().find(|m| {
-                                self.catalog_items
-                                    .get(m.app_idx)
-                                    .is_some_and(|a| a.id.eq_ignore_ascii_case(&snap.app_id))
-                            }).map(|m| (m.matched_copy.clone(), m.matched_keys.clone())),
-                        };
-                        let mut linked_notes = Vec::new();
-                        if let Some((cp, kp)) = auto_pair {
-                            if let Some(g) = self.games.get_mut(pos) {
-                                linked_notes = library::auto_link_game_inputs(g, Some(&cp), kp.as_deref());
-                            }
-                        }
-                        let note_suffix = if linked_notes.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", linked_notes.join(", "))
-                        };
                         if self.games[pos].needs_pc_build() {
                             self.open_pc_only_modal(pos);
                         } else if self.games[pos].needs_setup() || self.games[pos].needs_prepare() {
                             self.status_msg = match self.lang() {
-                                Lang::Pl => format!("Zainstalowano {}{note_suffix}! Kontynuuj w kreatorze.", snap.app_name),
-                                _ => format!("Installed {}{note_suffix}! Follow the Setup Wizard to finish.", snap.app_name),
+                                Lang::Pl => format!("Gotowe: {}{note_suffix}! Kontynuuj w kreatorze.", snap.app_name),
+                                _ => format!("Updated {}{note_suffix}! Continue in Setup Wizard.", snap.app_name),
                             };
                             self.open_setup_wizard(pos);
                         } else {
                             self.tab = Tab::Library;
                             self.screen = Screen::Main;
                             self.status_msg = match self.lang() {
-                                Lang::Pl => format!("Zainstalowano {}{note_suffix}! Nacisnij X aby grac.", snap.app_name),
-                                _ => format!("Installed {}{note_suffix}! Press X to play.", snap.app_name),
+                                Lang::Pl => format!("Gotowe: {}{note_suffix}! Nacisnij X aby grac.", snap.app_name),
+                                _ => format!("Ready: {}{note_suffix}! Press X to play.", snap.app_name),
                             };
                         }
                     } else {
-                        self.status_msg = format!(
-                            "Installed {} {}!",
-                            snap.app_name,
-                            snap.installed_version.unwrap_or_default()
-                        );
+                        self.status_msg = format!("Done: {}{note_suffix}", snap.app_name);
                     }
                 }
                 needs_redraw = true;
@@ -1989,6 +1959,19 @@ mod win_ui {
                     let prev = self.prev_buttons.unwrap_or(mask);
                     let pressed = mask & !prev;
                     self.prev_buttons = Some(mask);
+
+                    // Instant non-blocking cancel for active background download / copy / disc unpack via L2 + R2
+                    if self.installer.is_busy()
+                        && (mask & (L2 | R2)) == (L2 | R2)
+                        && (pressed & (L2 | R2)) != 0
+                    {
+                        self.installer.request_cancel();
+                        self.status_msg = match self.lang() {
+                            Lang::Pl => "Anulowanie operacji w tle...".into(),
+                            _ => "Cancelling background task...".into(),
+                        };
+                        return true;
+                    }
 
                     if pressed != 0 {
                         self.handle_button(pressed, hwnd);
@@ -2433,11 +2416,49 @@ mod win_ui {
             };
             let line = if prog.total_bytes > 0 {
                 let pct = ((prog.done_bytes as f64 / prog.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as i32;
-                format!("{} — {} ({pct}%{spd})", prog.app_name, prog.stage)
+                let done_h = config::format_bytes_human(prog.done_bytes);
+                let total_h = config::format_bytes_human(prog.total_bytes);
+                format!("{} — {}  {done_h} / {total_h} ({pct}%{spd})", prog.app_name, prog.stage)
             } else {
                 format!("{} — {}", prog.app_name, prog.stage)
             };
-            draw_text(dc, fonts.bold, &line, 66, top_y + 7, bar_w, 26, th.snow, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let cancel_hint = match lang {
+                Lang::Pl => "[L2+R2] Anuluj",
+                _ => "[L2+R2] Cancel",
+            };
+            let cancel_w = 188;
+            draw_text(
+                dc,
+                fonts.bold,
+                &line,
+                66,
+                top_y + 7,
+                bar_w - cancel_w - 16,
+                26,
+                th.snow,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            round_card(
+                dc,
+                66 + bar_w - cancel_w,
+                top_y + 6,
+                cancel_w,
+                27,
+                7,
+                rgb(64, 28, 34),
+                th.danger,
+            );
+            draw_text(
+                dc,
+                fonts.small,
+                cancel_hint,
+                66 + bar_w - cancel_w,
+                top_y + 6,
+                cancel_w,
+                27,
+                th.danger,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
             fill_rect_rgb(dc, 66, top_y + 40, bar_w, 10, th.bg);
             if prog.total_bytes > 0 {
                 let pct = ((prog.done_bytes as f64 / prog.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as i32;

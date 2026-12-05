@@ -196,16 +196,37 @@ fn list_disc(image: &Path, kind: &str) -> io::Result<Vec<DiscEntry>> {
 
 /// Pure-Rust in-process extraction of Xbox (`xdvdfs`) or PS2/PSP/PC (`iso9660`) disc images.
 pub fn unpack_disc_image(image: &Path, kind: &str, dest: &Path) -> Result<u64, String> {
+    unpack_disc_image_with_progress(image, kind, dest, |_, _| true)
+}
+
+/// Pure-Rust disc image extraction with live byte progress callback (`on_progress(done, total) -> keep_going`).
+pub fn unpack_disc_image_with_progress<F>(
+    image: &Path,
+    kind: &str,
+    dest: &Path,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, u64) -> bool,
+{
     let entries = list_disc(image, kind).map_err(|e| format!("Disc read error: {e}"))?;
+    let total_size: u64 = entries
+        .iter()
+        .filter(|e| e.offset != u64::MAX)
+        .map(|e| e.size)
+        .sum();
     let mut f = File::open(image).map_err(|e| format!("Cannot open disc image: {e}"))?;
     fs::create_dir_all(dest).map_err(|e| format!("Cannot create extract dir: {e}"))?;
-    let mut buf = vec![0u8; 2 * 1024 * 1024];
+    let mut buf = vec![0u8; 512 * 1024];
     let mut total = 0u64;
 
     for e in entries.iter().filter(|e| e.offset == u64::MAX) {
         let _ = fs::create_dir_all(dest.join(&e.path));
     }
     for e in entries.iter().filter(|e| e.offset != u64::MAX) {
+        if !on_progress(total, total_size) {
+            return Err("Cancelled by user".into());
+        }
         let to = dest.join(&e.path);
         if let Some(p) = to.parent() {
             fs::create_dir_all(p).map_err(|err| format!("Mkdir failed: {err}"))?;
@@ -214,11 +235,14 @@ pub fn unpack_disc_image(image: &Path, kind: &str, dest: &Path) -> Result<u64, S
             total += e.size;
             continue;
         }
-        let mut out = io::BufWriter::new(File::create(&to).map_err(|err| format!("Create failed: {err}"))?);
+        let mut out = io::BufWriter::with_capacity(512 * 1024, File::create(&to).map_err(|err| format!("Create failed: {err}"))?);
         f.seek(SeekFrom::Start(e.offset))
             .map_err(|err| format!("Seek failed: {err}"))?;
         let mut left = e.size;
         while left > 0 {
+            if !on_progress(total, total_size) {
+                return Err("Cancelled by user".into());
+            }
             let n = (left as usize).min(buf.len());
             f.read_exact(&mut buf[..n])
                 .map_err(|err| format!("Disc read error: {err}"))?;
@@ -229,6 +253,7 @@ pub fn unpack_disc_image(image: &Path, kind: &str, dest: &Path) -> Result<u64, S
         }
         out.flush().map_err(|err| format!("Flush error: {err}"))?;
     }
+    let _ = on_progress(total, total_size.max(total));
     Ok(total)
 }
 
@@ -794,19 +819,49 @@ fn infer_platform_hint(
     String::new()
 }
 
+/// Strip ROM/Redump/Switch bracket tags like `[0400486024DEC000]`, `[v131072]`, `(USA)`, `(Rev 1)`
+/// from filenames so pure title words remain.
+fn strip_rom_filename_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ if paren_depth == 0 && bracket_depth == 0 => out.push(ch),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
+fn is_sequel_token(w: &str) -> bool {
+    !w.is_empty()
+        && (w.bytes().all(|b| b.is_ascii_digit())
+            || matches!(w, "ii" | "iii" | "iv" | "v" | "vi" | "vii" | "viii" | "ix" | "x"))
+}
+
 fn significant_words(text: &str) -> Vec<String> {
+    let cleaned = strip_rom_filename_tags(text);
     let mut out = Vec::new();
-    for raw in text.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()) {
-        if raw.len() < 2 {
+    for raw in cleaned.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()) {
+        // Keep single digits ("2", "3", "4", "5") and Roman numerals ("v", "x") so "GTA V" != "GTA Vice City Stories"!
+        let keep_short = raw.len() == 1 && (raw.bytes().all(|b| b.is_ascii_digit()) || matches!(raw, "v" | "x"));
+        if raw.len() < 2 && !keep_short {
             continue;
         }
         if matches!(
             raw,
             "the" | "of" | "and" | "for" | "in" | "to" | "on" | "by" | "with"
-                | "usa" | "eur" | "jpn" | "europe" | "japan" | "rev" | "ver" | "version"
+                | "usa" | "eur" | "jpn" | "europe" | "japan" | "world" | "ntsc" | "pal"
+                | "rev" | "ver" | "version" | "redump" | "trimmed" | "decrypted" | "clean"
                 | "recomp" | "recompiled" | "decomp" | "decompiled" | "port" | "pc" | "native"
                 | "edition" | "launcher" | "hd" | "remastered" | "your" | "own" | "copy"
                 | "iso" | "xiso" | "xci" | "nsp" | "nup" | "z64" | "v64" | "n64" | "rom" | "disc"
+                | "base" | "update" | "dlc"
         ) {
             continue;
         }
@@ -822,6 +877,42 @@ fn significant_words(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Strict title word matcher that prevents franchise-prefix collisions such as
+/// "Grand Theft Auto V" or "Grand Theft Auto: Vice City" matching "Grand Theft Auto - Vice City Stories".
+fn titles_strictly_match(app_words: &[String], copy_words: &[String]) -> Option<usize> {
+    if app_words.is_empty() || copy_words.is_empty() {
+        return None;
+    }
+    // Sequel numbers & Roman numerals MUST agree in both directions!
+    for w in app_words.iter().filter(|w| is_sequel_token(w)) {
+        if !copy_words.iter().any(|c| c == w) {
+            return None;
+        }
+    }
+    for w in copy_words.iter().filter(|w| is_sequel_token(w)) {
+        if !app_words.iter().any(|a| a == w) {
+            return None;
+        }
+    }
+    let overlap = count_word_overlap(app_words, copy_words);
+    if overlap == 0 {
+        return None;
+    }
+    // Exact title word set equality
+    if overlap == app_words.len() && overlap == copy_words.len() {
+        if overlap >= 2 || app_words[0].len() >= 4 {
+            return Some(overlap);
+        }
+        return None;
+    }
+    // Allow slightly shortened user filenames (e.g. "Zelda Ocarina of Time" -> "The Legend of Zelda: Ocarina of Time")
+    // ONLY when the user's filename introduces zero unexplained extra words and covers >= 67% of the catalog title.
+    if overlap >= 2 && overlap == copy_words.len() && overlap * 3 >= app_words.len() * 2 {
+        return Some(overlap);
+    }
+    None
 }
 
 fn platform_compatible(copy_hint: &str, app_origin: &str) -> bool {
@@ -921,31 +1012,32 @@ pub fn match_catalog_to_local_copies(
 
             // 5. Extracted folder + title match (e.g. E:\xbox360\halo 2, halo ce)
             if score < 150 && copy.is_dir && platform_compatible(&copy.platform_hint, &app.origin) {
-                let overlap = title_overlap_score(&app_words, &copy.name);
+                let copy_words = significant_words(&copy.name);
                 let chk_low = checks.file.trim().to_ascii_lowercase();
                 let has_check_file = !chk_low.is_empty()
                     && (copy.dir_entries.iter().any(|e| e == &chk_low)
                         || copy.path.join(&checks.file).exists());
-                if has_check_file && overlap >= 1 {
+                if let Some(overlap) = titles_strictly_match(&app_words, &copy_words) {
+                    if has_check_file {
+                        score = 175;
+                        reason = format!("Folder OK ({})", checks.file);
+                    } else {
+                        score = 145 + (overlap as i32 * 5);
+                        reason = format!(
+                            "Folder Match ({})",
+                            if copy.platform_hint.is_empty() { "DIR" } else { &copy.platform_hint }
+                        );
+                    }
+                } else if has_check_file && title_overlap_score(&app_words, &copy.name) >= 1 {
                     score = 175;
                     reason = format!("Folder OK ({})", checks.file);
-                } else if overlap >= 2 || (app_words.len() == 1 && overlap == 1 && app_words[0].len() >= 4) {
-                    let full_match = overlap == app_words.len();
-                    if full_match || (overlap >= 2 && overlap * 2 >= app_words.len()) {
-                        score = 145 + (overlap as i32 * 5);
-                        reason = format!("Folder Match ({})", if copy.platform_hint.is_empty() { "DIR" } else { &copy.platform_hint });
-                    }
                 }
             }
 
             // 6. Platform-aware file title match (e.g. Pokemon Legends Arceus.xci -> Arceuszada, Ocarina of Time.nup -> ocarina-recomp)
             if score < 140 && !copy.is_dir && platform_compatible(&copy.platform_hint, &app.origin) {
                 let copy_words = significant_words(&copy.name);
-                let overlap = count_word_overlap(&app_words, &copy_words);
-                let enough = !app_words.is_empty()
-                    && ((overlap == app_words.len() && (app_words.len() >= 2 || app_words[0].len() >= 5))
-                        || (overlap >= 2 && overlap * 3 >= app_words.len() * 2));
-                if enough {
+                if let Some(overlap) = titles_strictly_match(&app_words, &copy_words) {
                     // Bonus if Switch 2 .nup matches explicit switch2 origin
                     let exact_plat_bonus = if !copy.platform_hint.is_empty()
                         && app.origin.eq_ignore_ascii_case(&copy.platform_hint)
@@ -1268,9 +1360,46 @@ mod tests {
         halo2.game = "Halo 2".into();
         halo2.origin = "xbox".into();
 
-        let catalog = vec![arceus, oot_sw2, oot_n64, halo2];
+        let mut gtav = CatalogApp::default();
+        gtav.id = "gtav-recomp".into();
+        gtav.name = "Grand Theft Auto V".into();
+        gtav.game = "Grand Theft Auto V".into();
+        gtav.origin = String::new(); // Even with empty origin, GTA V must NOT match GTA Vice City Stories!
+
+        let mut gta_vc = CatalogApp::default();
+        gta_vc.id = "gta-vc-recomp".into();
+        gta_vc.name = "Grand Theft Auto Vice City".into();
+        gta_vc.game = "Grand Theft Auto: Vice City".into();
+        gta_vc.origin = "ps2".into();
+
+        let mut vcs = CatalogApp::default();
+        vcs.id = "gta-vcs-recomp".into();
+        vcs.name = "Grand Theft Auto Vice City Stories".into();
+        vcs.game = "Grand Theft Auto: Vice City Stories".into();
+        vcs.origin = "ps2".into();
+
+        let mut halo_ce = CatalogApp::default();
+        halo_ce.id = "halo-ce".into();
+        halo_ce.name = "Halo Combat Evolved".into();
+        halo_ce.game = "Halo: Combat Evolved".into();
+        halo_ce.origin = "xbox".into();
+
+        let catalog = vec![arceus, oot_sw2, oot_n64, halo2, halo_ce, gtav, gta_vc, vcs];
         let index = LocalStorageIndex {
             copies: vec![
+                LocalGameCopy {
+                    path: PathBuf::from(r"D:\recompgames\Grand Theft Auto - Vice City Stories (USA).iso"),
+                    name: "Grand Theft Auto - Vice City Stories (USA).iso".into(),
+                    is_dir: false,
+                    size: 4_149_182_464,
+                    ext: "iso".into(),
+                    platform_hint: "ps2".into(),
+                    rom_id: Some("SLUS_215.90".into()),
+                    nup_build_id: None,
+                    iso9660_roots: vec!["slus_215.90".into(), "system.cnf".into()],
+                    xdvdfs_roots: Vec::new(),
+                    dir_entries: Vec::new(),
+                },
                 LocalGameCopy {
                     path: PathBuf::from(r"D:\recompgames\Pokemon Legends Arceus.xci"),
                     name: "Pokemon Legends Arceus.xci".into(),
@@ -1320,6 +1449,10 @@ mod tests {
         assert!(ids.contains(&"arceuszada"), "expected arceuszada in {ids:?}");
         assert!(ids.contains(&"ocarina-recomp"), "expected ocarina-recomp in {ids:?}");
         assert!(ids.contains(&"halo2-recomp"), "expected halo2-recomp in {ids:?}");
+        assert!(ids.contains(&"gta-vcs-recomp"), "expected gta-vcs-recomp in {ids:?}");
+        assert!(!ids.contains(&"gtav-recomp"), "GTA V must not match PS2 Vice City Stories ISO: {ids:?}");
+        assert!(!ids.contains(&"gta-vc-recomp"), "GTA Vice City must not match Vice City Stories ISO: {ids:?}");
+        assert!(!ids.contains(&"halo-ce"), "Halo CE must not match Halo 2 folder: {ids:?}");
         // N64 Ocarina of Time must NOT falsely match a Switch 2 .nup!
         assert!(!ids.contains(&"shipwright"), "N64 shipwright must not match Switch 2 .nup: {ids:?}");
         // Switch match must auto-attach prod.keys!

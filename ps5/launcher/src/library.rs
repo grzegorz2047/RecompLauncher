@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -905,20 +905,32 @@ pub struct PlaceOutcome {
 }
 
 /// Place a user-picked ROM / ISO / folder into the recomp's expected slot.
-/// Automatically unpacks Xbox (`xdvdfs`) / PS2/PSP/PC (`iso9660`) disc images and ZIP archives
-/// in pure Rust when requested by `input.extract`, and verifies CRC32 when known dumps exist.
 pub fn place_setup_input(
     game: &mut InstalledGame,
     input: &SetupInput,
     source: &Path,
 ) -> Result<PlaceOutcome, String> {
+    place_setup_input_with_progress(game, input, source, |_, _, _| true)
+}
+
+/// Streaming, cancelable, progress-reporting placement of a ROM / ISO / folder (never blocks UI when run on worker thread).
+pub fn place_setup_input_with_progress<F>(
+    game: &mut InstalledGame,
+    input: &SetupInput,
+    source: &Path,
+    mut on_progress: F,
+) -> Result<PlaceOutcome, String>
+where
+    F: FnMut(&str, u64, u64) -> bool,
+{
     if !source.exists() {
         return Err(format!("Selected file does not exist: {}", source.display()));
     }
     let install_dir = PathBuf::from(&game.install_dir);
 
     let (crc32_hex, crc_verified) = if source.is_file() && !input.known_crc32.is_empty() {
-        let crc = file_crc32(source).map_err(|e| format!("CRC32 read failed: {e}"))?;
+        let crc = file_crc32_with_progress(source, |d, t| on_progress("Verifying CRC32...", d, t))
+            .map_err(|e| format!("CRC32 check failed: {e}"))?;
         let ok = input.known_crc32.iter().any(|k| k.eq_ignore_ascii_case(&crc));
         (Some(crc), Some(ok))
     } else {
@@ -936,10 +948,13 @@ pub fn place_setup_input(
             install_dir.clone()
         };
         let bytes = if extract_kind == "zip" {
+            let _ = on_progress("Unpacking archive...", 0, 0);
             crate::install::extract_archive_in_process(source, &dest_dir)?;
             fs::metadata(source).map(|m| m.len()).unwrap_or(0)
         } else {
-            crate::disc::unpack_disc_image(source, &extract_kind, &dest_dir)?
+            crate::disc::unpack_disc_image_with_progress(source, &extract_kind, &dest_dir, |d, t| {
+                on_progress("Unpacking disc image...", d, t)
+            })?
         };
         game.input_paths
             .insert(input.id.clone(), dest_dir.to_string_lossy().into_owned());
@@ -982,16 +997,20 @@ pub fn place_setup_input(
     };
 
     if source.is_dir() {
-        copy_dir_recursive(source, &target).map_err(|e| format!("Copy folder failed: {e}"))?;
+        let total = dir_total_bytes(source);
+        let mut done = 0u64;
+        copy_dir_streaming(source, &target, &mut done, total, &mut on_progress)?;
     } else {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Cannot create folder: {e}"))?;
         }
         if normalize_key(&source.to_string_lossy()) != normalize_key(&target.to_string_lossy()) {
-            // Try instant hard link first (zero extra space on same drive), fall back to copy across drives.
+            // Try instant hard link first (zero extra space on same drive), fall back to buffered streaming copy.
             let _ = fs::remove_file(&target);
             if fs::hard_link(source, &target).is_err() {
-                fs::copy(source, &target).map_err(|e| format!("Copy file failed: {e}"))?;
+                let total = fs::metadata(source).map(|m| m.len()).unwrap_or(0);
+                let mut done = 0u64;
+                copy_file_streaming(source, &target, &mut done, total, &mut on_progress)?;
             }
         }
     }
@@ -1007,12 +1026,16 @@ pub fn place_setup_input(
 }
 
 /// Automatically link a detected local game copy (and optional `prod.keys` / `title.keys`) into an
-/// installed game's matching `SetupInput` slots so the user never has to browse drives manually.
-pub fn auto_link_game_inputs(
+/// installed game's matching `SetupInput` slots with streaming progress reporting.
+pub fn auto_link_game_inputs_with_progress<F>(
     game: &mut InstalledGame,
     preferred_copy: Option<&Path>,
     preferred_keys: Option<&Path>,
-) -> Vec<String> {
+    mut on_progress: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(&str, u64, u64) -> bool,
+{
     let mut notes = Vec::new();
     let inputs = game.setup_inputs();
     let has_manifest = game.manifest.is_some();
@@ -1027,7 +1050,7 @@ pub fn auto_link_game_inputs(
 
         if is_key_slot {
             if let Some(kp) = preferred_keys.filter(|p| p.exists()) {
-                if place_setup_input(game, &inp, kp).is_ok() {
+                if place_setup_input_with_progress(game, &inp, kp, &mut on_progress).is_ok() {
                     notes.push(format!(
                         "Keys: {}",
                         kp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -1038,8 +1061,6 @@ pub fn auto_link_game_inputs(
         }
 
         if let Some(cp) = preferred_copy.filter(|p| p.exists()) {
-            // If there is no manifest (only generic catalog `needs`) and the copy is very large (>512 MiB),
-            // reference it in `input_paths` without blindly duplicating gigabytes into an unknown location.
             let huge_no_manifest = !has_manifest
                 && cp.is_file()
                 && fs::metadata(cp).map(|m| m.len() > 512 * 1024 * 1024).unwrap_or(false);
@@ -1050,7 +1071,8 @@ pub fn auto_link_game_inputs(
                     "Linked {}",
                     cp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
                 ));
-            } else if let Ok(outcome) = place_setup_input(game, &inp, cp) {
+            } else {
+                let outcome = place_setup_input_with_progress(game, &inp, cp, &mut on_progress)?;
                 if let Some(bytes) = outcome.unpacked_bytes {
                     notes.push(format!(
                         "Unpacked ({})",
@@ -1070,33 +1092,110 @@ pub fn auto_link_game_inputs(
         game.discovered_local = false;
         let _ = upsert_installed_game(game.clone());
     }
-    notes
+    Ok(notes)
 }
 
-pub fn file_crc32(path: &Path) -> io::Result<String> {
+fn file_crc32_with_progress<F>(path: &Path, mut on_progress: F) -> io::Result<String>
+where
+    F: FnMut(u64, u64) -> bool,
+{
+    let total = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut f = File::open(path)?;
     let mut hasher = Crc32Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 512 * 1024];
+    let mut done = 0u64;
     loop {
+        if !on_progress(done, total) {
+            return Err(io::Error::other("Cancelled by user"));
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        done += n as u64;
     }
     Ok(format!("{:08x}", hasher.finalize()))
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
+fn dir_total_bytes(dir: &Path) -> u64 {
+    let mut sum = 0u64;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() {
+                    sum = sum.saturating_add(dir_total_bytes(&p));
+                } else {
+                    sum = sum.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    sum
+}
+
+fn copy_file_streaming<F>(
+    src: &Path,
+    dst: &Path,
+    done: &mut u64,
+    total: u64,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, u64, u64) -> bool,
+{
+    let fname = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let stage = format!("Copying {fname}...");
+    let mut r = File::open(src).map_err(|e| format!("Open source failed: {e}"))?;
+    let mut w = File::create(dst).map_err(|e| format!("Create destination failed: {e}"))?;
+    let mut buf = vec![0u8; 512 * 1024];
+    loop {
+        if !on_progress(&stage, *done, total) {
+            drop(w);
+            let _ = fs::remove_file(dst);
+            return Err("Cancelled by user".into());
+        }
+        let n = r.read(&mut buf).map_err(|e| format!("Read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        w.write_all(&buf[..n]).map_err(|e| format!("Write error: {e}"))?;
+        *done = done.saturating_add(n as u64);
+    }
+    w.flush().map_err(|e| format!("Flush error: {e}"))?;
+    let _ = on_progress(&stage, *done, total.max(*done));
+    Ok(())
+}
+
+fn copy_dir_streaming<F>(
+    src: &Path,
+    dst: &Path,
+    done: &mut u64,
+    total: u64,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, u64, u64) -> bool,
+{
+    fs::create_dir_all(dst).map_err(|e| format!("Mkdir failed: {e}"))?;
+    let rd = fs::read_dir(src).map_err(|e| format!("Read dir failed: {e}"))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("Dir entry failed: {e}"))?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if from.is_dir() {
-            copy_dir_recursive(&from, &to)?;
+            copy_dir_streaming(&from, &to, done, total, on_progress)?;
         } else {
-            fs::copy(&from, &to)?;
+            let _ = fs::remove_file(&to);
+            if fs::hard_link(&from, &to).is_ok() {
+                *done = done.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            } else {
+                copy_file_streaming(&from, &to, done, total, on_progress)?;
+            }
         }
     }
     Ok(())
