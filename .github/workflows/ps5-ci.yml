@@ -187,6 +187,8 @@ jobs:
         with:
           path: ps5/.work/wine-cache
           key: rl-wine-cache-v1-${{ hashFiles('ps5/pins.env', 'ps5/patches/prospero-win/0002-*', 'ps5/patches/prospero-win/0003-*', 'ps5/patches/prospero-win/0004-*', 'ps5/patches/prospero-win/0011-*', 'ps5/patches/prospero-win/0014-*', 'ps5/patches/prospero-win/0017-*', 'ps5/patches/prospero-win/0018-*', 'ps5/patches/prospero-win/0019-*', 'ps5/patches/prospero-win/0020-*', 'ps5/patches/prospero-win/0023-*', 'ps5/standalone/native/build_prefix_seed.py') }}
+          restore-keys: |
+            rl-wine-cache-v1-
 
       - uses: actions/download-artifact@v4
         with:

@@ -187,13 +187,20 @@ if [ ! -f "$cached_wine/prx/sce_module/wineserver.prx" ] || [ ! -f "$cached_wine
   cp "$wine_ps5_work/report.json" "$cached_wine/report.json"
 fi
 
-# 6. Clean PS5 console prefix seed (cached in wine_cache)
+# 6. Clean PS5 console prefix seed with PS5-tuned DXVK (cached in wine_cache)
+dxvk_ver="${DXVK_TAG#v}"
+dxvk_tar="$wine_cache/dxvk-${dxvk_ver}.tar.gz"
+download_checked "https://github.com/mpereiraesaa/dxvk/releases/download/${DXVK_TAG}/dxvk-${dxvk_ver}.tar.gz" \
+  "$dxvk_tar" "$DXVK_SHA256"
+
 cached_prefix="$wine_cache/prefix-seed"
-if [ ! -f "$cached_prefix/system.reg" ] || [ ! -f "$cached_prefix/dosdevices/.pw-symlinks" ]; then
-  echo "==> Initializing clean PS5 console Wine prefix seed"
+dxgi_bytes=$(stat -c%s "$cached_prefix/drive_c/windows/system32/dxgi.dll" 2>/dev/null || echo 0)
+if [ ! -f "$cached_prefix/system.reg" ] || [ ! -f "$cached_prefix/dosdevices/.pw-symlinks" ] || [ "$dxgi_bytes" -lt 1000000 ]; then
+  echo "==> Initializing clean PS5 console Wine prefix seed (with DXVK ${DXVK_TAG})"
   rm -rf "$cached_prefix"
   PYTHONPATH="$ps5_root" python3 -m standalone.native.build_prefix_seed \
     --release-zip "$pw_zip" \
+    --dxvk-tarball "$dxvk_tar" \
     --output "$cached_prefix"
 fi
 

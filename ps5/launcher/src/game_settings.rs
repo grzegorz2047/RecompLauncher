@@ -426,7 +426,7 @@ fn flatten_json(prefix: &str, val: &Value, out: &mut BTreeMap<String, String>) {
 fn read_ini_or_toml_map(raw: &str, strip_quotes: bool) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let mut section = String::new();
-    for line in raw.lines() {
+    for line in raw.trim_start_matches('\u{feff}').lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
@@ -468,7 +468,7 @@ pub fn write_config_keys(path: &Path, format: &str, updates: &BTreeMap<String, S
 fn write_json_keys(path: &Path, updates: &BTreeMap<String, String>) -> std::io::Result<()> {
     let mut root: Value = fs::read_to_string(path)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     for (dot_key, raw_val) in updates {
         let parsed = parse_json_scalar(raw_val);
@@ -537,7 +537,7 @@ fn format_toml_val(raw: &str) -> String {
 
 fn write_ini_or_toml_keys(path: &Path, updates: &BTreeMap<String, String>, is_toml: bool) -> std::io::Result<()> {
     let raw = fs::read_to_string(path).unwrap_or_default();
-    let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+    let mut lines: Vec<String> = raw.trim_start_matches('\u{feff}').lines().map(str::to_owned).collect();
 
     for (full_key, raw_val) in updates {
         let (target_sec, key) = match full_key.rsplit_once('/').or_else(|| full_key.rsplit_once('.')) {
@@ -555,9 +555,10 @@ fn write_ini_or_toml_keys(path: &Path, updates: &BTreeMap<String, String>, is_to
         let mut sec_found = target_sec.is_empty();
         let mut insert_at = lines.len();
         let mut replaced = false;
+        let mut drop_indices = Vec::new();
 
         for (i, line) in lines.iter_mut().enumerate() {
-            let trimmed = line.trim();
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
             if trimmed.starts_with('[') && trimmed.ends_with(']') {
                 if !replaced && cur_sec.eq_ignore_ascii_case(target_sec) && !target_sec.is_empty() {
                     insert_at = i;
@@ -572,13 +573,20 @@ fn write_ini_or_toml_keys(path: &Path, updates: &BTreeMap<String, String>, is_to
             if cur_sec.eq_ignore_ascii_case(target_sec) && !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with(';') {
                 if let Some((k, _)) = trimmed.split_once('=') {
                     if k.trim().eq_ignore_ascii_case(key) {
-                        *line = new_line.clone();
-                        replaced = true;
-                        break;
+                        if !replaced {
+                            *line = new_line.clone();
+                            replaced = true;
+                        } else {
+                            drop_indices.push(i);
+                        }
+                        continue;
                     }
                 }
                 insert_at = i + 1;
             }
+        }
+        for idx in drop_indices.into_iter().rev() {
+            lines.remove(idx);
         }
 
         if !replaced {

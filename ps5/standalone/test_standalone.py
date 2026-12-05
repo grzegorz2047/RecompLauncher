@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: MIT
 
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 import zipfile
 
 from standalone.image import write_app_zip
 from standalone.native.build_prefix_seed import (
-    CONSOLE_CPU, CPU_KEY, PC_CPU, overlay_prospero_pe_modules, rewrite_system_reg, sanitize_symlinks,
+    CONSOLE_CPU, CPU_KEY, PC_CPU, overlay_dxvk_modules, overlay_prospero_pe_modules,
+    rewrite_system_reg, sanitize_symlinks,
 )
 from standalone.stage import (
     APP_SUBDIR, LIBRARY_EXE, LIBRARY_PROFILE, REPO_ROOT, RUNNER_EXECUTABLE, RUNTIME_DLLS, TITLE_ID,
@@ -128,6 +131,27 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual((prefix / "drive_c/windows/system32/advapi32.dll").read_bytes(), b"new-wine11")
         self.assertEqual((prefix / "drive_c/windows/system32/cryptbase.dll").read_bytes(), b"cryptbase11")
         self.assertEqual((prefix / "drive_c/windows/syswow64/cryptbase.dll").read_bytes(), b"cryptbase32")
+
+    def test_overlay_dxvk_modules_installs_x64_and_x32(self):
+        prefix = self.root / "prefix-dxvk"
+        (prefix / "drive_c/windows/system32").mkdir(parents=True)
+        (prefix / "drive_c/windows/system32/dxgi.dll").write_bytes(b"wine-builtin-dxgi")
+        dxvk_tgz = self.root / "dxvk.tar.gz"
+        with tarfile.open(dxvk_tgz, "w:gz") as tf:
+            for member_name, payload in (
+                ("dxvk-2.6.2-prospero3/x64/dxgi.dll", b"dxvk-x64-dxgi"),
+                ("dxvk-2.6.2-prospero3/x64/d3d11.dll", b"dxvk-x64-d3d11"),
+                ("dxvk-2.6.2-prospero3/x32/dxgi.dll", b"dxvk-x32-dxgi"),
+                ("dxvk-2.6.2-prospero3/x32/d3d9.dll", b"dxvk-x32-d3d9"),
+            ):
+                info = tarfile.TarInfo(name=member_name)
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+        overlay_dxvk_modules(prefix, dxvk_tgz)
+        self.assertEqual((prefix / "drive_c/windows/system32/dxgi.dll").read_bytes(), b"dxvk-x64-dxgi")
+        self.assertEqual((prefix / "drive_c/windows/system32/d3d11.dll").read_bytes(), b"dxvk-x64-d3d11")
+        self.assertEqual((prefix / "drive_c/windows/syswow64/dxgi.dll").read_bytes(), b"dxvk-x32-dxgi")
+        self.assertEqual((prefix / "drive_c/windows/syswow64/d3d9.dll").read_bytes(), b"dxvk-x32-d3d9")
 
     def test_write_app_zip_preserves_top_level_title_id_and_exec_bits(self):
         app = self.root / "staged"

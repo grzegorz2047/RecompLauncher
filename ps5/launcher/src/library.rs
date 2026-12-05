@@ -209,9 +209,20 @@ impl InstalledGame {
         let is_key_slot = input.role.eq_ignore_ascii_case("key")
             || input.id.to_ascii_lowercase().contains("key")
             || input.extensions.iter().any(|e| e.eq_ignore_ascii_case("keys"));
+        let mut extensions = input.extensions.clone();
+        if input.accepts_folder && extensions.is_empty() {
+            let chk = input.check.file.to_ascii_lowercase();
+            if chk.contains("default.xex")
+                || chk.contains("default.xbe")
+                || chk.contains("system.cnf")
+            {
+                extensions.push("iso".into());
+                extensions.push("xiso".into());
+            }
+        }
         crate::disc::MatchSpec {
             game_name: self.name.clone(),
-            extensions: input.extensions.clone(),
+            extensions,
             accepts_folder: input.accepts_folder,
             is_key_slot,
             check_file: input.check.file.clone(),
@@ -243,8 +254,14 @@ impl InstalledGame {
 
     pub fn input_status(&self, input: &SetupInput) -> InputState {
         let dir = Path::new(&self.install_dir);
+        let expects_folder_only = input.accepts_folder
+            && !input
+                .extensions
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case("iso") || e.eq_ignore_ascii_case("xiso"));
         if let Some(saved) = self.input_paths.get(&input.id) {
-            if Path::new(saved).exists() {
+            let sp = Path::new(saved);
+            if sp.exists() && (!expects_folder_only || sp.is_dir()) {
                 return InputState::Ready(saved.clone());
             }
         }
@@ -965,23 +982,46 @@ where
         (None, None)
     };
 
-    // Pure-Rust disc/archive extraction directly on PS5 when manifest specifies `extract`
+    // Pure-Rust disc/archive extraction directly on PS5 when manifest specifies `extract`,
+    // OR when manifest asks for an extracted folder (`kind: "folder"`, e.g. Forza Horizon 2's `default.xex`)
+    // and the player supplies an Xbox/Xbox 360 (XDVDFS) or PS2/PSP (ISO 9660) disc image!
     let extract_kind = input.extract.trim().to_ascii_lowercase();
-    if source.is_file() && matches!(extract_kind.as_str(), "iso9660" | "xdvdfs" | "zip") {
+    let expects_folder_only = input.accepts_folder
+        && !input
+            .extensions
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case("iso") || e.eq_ignore_ascii_case("xiso"));
+    let auto_disc_kind = if extract_kind.is_empty() && source.is_file() && expects_folder_only {
+        crate::disc::detect_disc_image_kind(source)
+    } else {
+        None
+    };
+    let effective_extract = if !extract_kind.is_empty() {
+        extract_kind.as_str()
+    } else {
+        auto_disc_kind.unwrap_or("")
+    };
+    if source.is_file() && matches!(effective_extract, "iso9660" | "xdvdfs" | "zip") {
         let dest_dir = if !input.destination.trim().is_empty() {
             install_dir.join(input.destination.trim())
         } else if !input.into.trim().is_empty() && input.into.trim() != "." {
             install_dir.join(input.into.trim())
+        } else if auto_disc_kind.is_some() {
+            if install_dir.join("assets").is_dir() {
+                install_dir.join("assets").join("game_root")
+            } else {
+                install_dir.join("game_files")
+            }
         } else {
             install_dir.clone()
         };
-        let bytes = if extract_kind == "zip" {
+        let bytes = if effective_extract == "zip" {
             let _ = on_progress("Unpacking archive...", 0, 0);
             crate::install::extract_archive_in_process(source, &dest_dir)?;
             fs::metadata(source).map(|m| m.len()).unwrap_or(0)
         } else {
-            crate::disc::unpack_disc_image_with_progress(source, &extract_kind, &dest_dir, |d, t| {
-                on_progress("Unpacking disc image...", d, t)
+            crate::disc::unpack_disc_image_with_progress(source, effective_extract, &dest_dir, |d, t| {
+                on_progress("Unpacking disc image on PS5...", d, t)
             })?
         };
         game.input_paths

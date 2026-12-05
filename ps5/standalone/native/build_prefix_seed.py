@@ -6,6 +6,7 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
+import tarfile
 from zipfile import ZipFile
 
 from standalone.stage import verify_prefix_seed
@@ -93,10 +94,46 @@ def overlay_prospero_pe_modules(prefix: Path, release_zip: Path) -> None:
                         shutil.copyfileobj(src, dst)
 
 
+def overlay_dxvk_modules(prefix: Path, dxvk_tarball: Path) -> None:
+    """Install PS5-tuned DXVK x64 (system32) and x32 (syswow64) DLLs into the prefix seed.
+
+    Required for both Direct3D 8/9/10/11 titles AND Direct3D 12 titles via vkd3d-proton (which
+    relies on DXVK's dxgi.dll for Vulkan adapter enumeration rather than Wine's wined3d dxgi).
+    """
+    sys32 = prefix / "drive_c/windows/system32"
+    syswow64 = prefix / "drive_c/windows/syswow64"
+    sys32.mkdir(parents=True, exist_ok=True)
+    syswow64.mkdir(parents=True, exist_ok=True)
+    installed_x64 = set()
+    with tarfile.open(dxvk_tarball, "r:*") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            parts = PurePosixPath(member.name).parts
+            if len(parts) < 2 or not parts[-1].lower().endswith(".dll"):
+                continue
+            if "x64" in parts:
+                target = sys32 / parts[-1]
+                installed_x64.add(parts[-1].lower())
+            elif "x32" in parts:
+                target = syswow64 / parts[-1]
+            else:
+                continue
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                continue
+            with extracted, target.open("wb") as dst:
+                shutil.copyfileobj(extracted, dst)
+    for required in ("dxgi.dll", "d3d11.dll"):
+        if required not in installed_x64:
+            raise ValueError(f"DXVK archive missing required x64 DLL: {required}")
+
+
 def build_prefix_seed(
     release_zip: Path,
     output: Path,
     *,
+    dxvk_tarball: Path | None = None,
     wine_bin: str = "wine",
     wineserver_bin: str = "wineserver",
 ) -> None:
@@ -141,6 +178,8 @@ def build_prefix_seed(
     system_reg.write_bytes(rewrite_system_reg(system_reg.read_bytes()))
 
     overlay_prospero_pe_modules(destination, release_zip.resolve())
+    if dxvk_tarball is not None:
+        overlay_dxvk_modules(destination, dxvk_tarball.resolve())
 
     # Remove any transient .wineserver socket dirs or lock files if created.
     for extra in (".wineserver", "drive_c/RecompLauncher"):
@@ -155,12 +194,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-zip", type=Path, required=True, help="Verified prospero-win-v0.3.0.zip")
     parser.add_argument("--output", type=Path, required=True, help="Output clean prefix seed directory")
+    parser.add_argument("--dxvk-tarball", type=Path, default=None, help="Verified PS5-tuned DXVK .tar.gz archive")
     parser.add_argument("--wine", default="wine", help="Host wine binary used for wineboot --init")
     parser.add_argument("--wineserver", default="wineserver", help="Host wineserver binary")
     args = parser.parse_args()
     try:
         build_prefix_seed(
-            args.release_zip, args.output, wine_bin=args.wine, wineserver_bin=args.wineserver
+            args.release_zip,
+            args.output,
+            dxvk_tarball=args.dxvk_tarball,
+            wine_bin=args.wine,
+            wineserver_bin=args.wineserver,
         )
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"build_prefix_seed: {error}\n")

@@ -194,6 +194,20 @@ fn list_disc(image: &Path, kind: &str) -> io::Result<Vec<DiscEntry>> {
     Ok(out)
 }
 
+/// Detect whether `image` is an Xbox/Xbox 360 (`"xdvdfs"`) or PS2/PSP/PC (`"iso9660"`) disc image.
+pub fn detect_disc_image_kind(image: &Path) -> Option<&'static str> {
+    let mut f = File::open(image).ok()?;
+    if xdvdfs_base(&mut f).is_some() {
+        return Some("xdvdfs");
+    }
+    if let Ok(pvd) = read_at(&mut f, 16 * SECTOR, 2048) {
+        if pvd.len() >= 6 && &pvd[1..6] == b"CD001" {
+            return Some("iso9660");
+        }
+    }
+    None
+}
+
 /// Pure-Rust in-process extraction of Xbox (`xdvdfs`) or PS2/PSP/PC (`iso9660`) disc images.
 pub fn unpack_disc_image(image: &Path, kind: &str, dest: &Path) -> Result<u64, String> {
     unpack_disc_image_with_progress(image, kind, dest, |_, _| true)
