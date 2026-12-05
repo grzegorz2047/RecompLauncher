@@ -37,7 +37,7 @@ mod win_ui {
     use crate::art::{self, ArtCache, DibImage, QrMatrix};
     use crate::catalog::{self, CatalogApp, Ps5Compat};
     use crate::config::{self, RemoteInput, RemoteInputStatus, UiSettings};
-    use crate::disc::{self, AutoMatchCandidate};
+    use crate::disc::{self, AutoMatchCandidate, DetectedCatalogMatch, LocalStorageIndex};
     use crate::game_settings::{self, GameSettingRow};
     use crate::handoff::{self, DiagnosticTraceMode, HandoffRequest};
     use crate::i18n::{tr, Lang};
@@ -100,17 +100,19 @@ mod win_ui {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Tab {
         Library,
+        MyFiles,
         Discover,
         WebQr,
         Settings,
     }
 
     impl Tab {
-        const ALL: [Tab; 4] = [Tab::Library, Tab::Discover, Tab::WebQr, Tab::Settings];
+        const ALL: [Tab; 5] = [Tab::Library, Tab::MyFiles, Tab::Discover, Tab::WebQr, Tab::Settings];
 
         fn next(self) -> Self {
             match self {
-                Tab::Library => Tab::Discover,
+                Tab::Library => Tab::MyFiles,
+                Tab::MyFiles => Tab::Discover,
                 Tab::Discover => Tab::WebQr,
                 Tab::WebQr => Tab::Settings,
                 Tab::Settings => Tab::Library,
@@ -120,7 +122,8 @@ mod win_ui {
         fn prev(self) -> Self {
             match self {
                 Tab::Library => Tab::Settings,
-                Tab::Discover => Tab::Library,
+                Tab::MyFiles => Tab::Library,
+                Tab::Discover => Tab::MyFiles,
                 Tab::WebQr => Tab::Discover,
                 Tab::Settings => Tab::WebQr,
             }
@@ -218,6 +221,17 @@ mod win_ui {
         sort_alpha: bool,
         disc_idx: usize,
         osk: OskState,
+
+        // From My Files (reverse folder/ROM/ISO/NUP/Xbox matcher)
+        local_index_shared: Arc<Mutex<LocalStorageIndex>>,
+        local_scan_dirty: Arc<std::sync::atomic::AtomicBool>,
+        local_scanning: Arc<std::sync::atomic::AtomicBool>,
+        local_index: LocalStorageIndex,
+        detected_matches: Vec<DetectedCatalogMatch>,
+        my_files_filtered: Vec<usize>,
+        my_files_ps5_only: bool,
+        my_files_idx: usize,
+        pending_autolink: Option<(String, PathBuf, Option<PathBuf>)>,
 
         // Guided 3-step Setup Wizard
         wizard_game_idx: usize,
@@ -329,6 +343,15 @@ mod win_ui {
                 sort_alpha: false,
                 disc_idx: 0,
                 osk: OskState::default(),
+                local_index_shared: Arc::new(Mutex::new(LocalStorageIndex::default())),
+                local_scan_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                local_scanning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                local_index: LocalStorageIndex::default(),
+                detected_matches: Vec::new(),
+                my_files_filtered: Vec::new(),
+                my_files_ps5_only: true,
+                my_files_idx: 0,
+                pending_autolink: None,
                 wizard_game_idx: 0,
                 wizard_row: 0,
                 wizard_candidates: Vec::new(),
@@ -371,7 +394,40 @@ mod win_ui {
             };
             state.rebuild_catalog_filter();
             state.spawn_catalog_fetch(false);
+            state.spawn_local_files_scan();
             state
+        }
+
+        fn spawn_local_files_scan(&self) {
+            if self.local_scanning.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let shared = Arc::clone(&self.local_index_shared);
+            let dirty = Arc::clone(&self.local_scan_dirty);
+            let scanning = Arc::clone(&self.local_scanning);
+            let extra = self.paths.clone();
+            thread::spawn(move || {
+                let idx = disc::scan_local_storage(&extra);
+                if let Ok(mut g) = shared.lock() {
+                    *g = idx;
+                }
+                scanning.store(false, std::sync::atomic::Ordering::Release);
+                dirty.store(true, std::sync::atomic::Ordering::Release);
+            });
+        }
+
+        fn rebuild_my_files_matches(&mut self) {
+            self.detected_matches = disc::match_catalog_to_local_copies(&self.catalog_items, &self.local_index);
+            self.my_files_filtered = self
+                .detected_matches
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !self.my_files_ps5_only || m.ps5_ready)
+                .map(|(i, _)| i)
+                .collect();
+            if self.my_files_idx >= self.my_files_filtered.len() {
+                self.my_files_idx = self.my_files_filtered.len().saturating_sub(1);
+            }
         }
 
         fn lang(&self) -> Lang {
@@ -870,11 +926,13 @@ mod win_ui {
 
             match self.tab {
                 Tab::Library => self.handle_library_tab(btn),
+                Tab::MyFiles => self.handle_my_files_tab(btn),
                 Tab::Discover => self.handle_discover_tab(btn),
                 Tab::WebQr => {
                     if btn & TRIANGLE != 0 {
                         self.reload_library();
                         self.spawn_catalog_fetch(true);
+                        self.spawn_local_files_scan();
                         self.status_msg = match self.lang() {
                             Lang::Pl => "Odswiezono biblioteke, dyski i katalog.".into(),
                             _ => "Refreshed library, storage, and catalog.".into(),
@@ -882,6 +940,87 @@ mod win_ui {
                     }
                 }
                 Tab::Settings => self.handle_settings_tab(btn, hwnd),
+            }
+        }
+
+        fn handle_my_files_tab(&mut self, btn: u16) {
+            if btn & TRIANGLE != 0 {
+                self.spawn_local_files_scan();
+                self.status_msg = tr(self.lang(), "Scanning USB & PS5 drives...").to_owned();
+                return;
+            }
+            if btn & SQUARE != 0 {
+                self.my_files_ps5_only = !self.my_files_ps5_only;
+                self.my_files_idx = 0;
+                self.rebuild_my_files_matches();
+                self.status_msg = tr(
+                    self.lang(),
+                    if self.my_files_ps5_only { "PS5 Ready Only" } else { "All Catalog" },
+                )
+                .to_owned();
+                return;
+            }
+            if self.my_files_filtered.is_empty() {
+                return;
+            }
+            if btn & UP != 0 {
+                self.my_files_idx = if self.my_files_idx == 0 {
+                    self.my_files_filtered.len() - 1
+                } else {
+                    self.my_files_idx - 1
+                };
+            } else if btn & DOWN != 0 {
+                self.my_files_idx = (self.my_files_idx + 1) % self.my_files_filtered.len();
+            } else if btn & LEFT != 0 {
+                self.my_files_idx = self.my_files_idx.saturating_sub(LIST_ROWS);
+            } else if btn & RIGHT != 0 {
+                self.my_files_idx = (self.my_files_idx + LIST_ROWS).min(self.my_files_filtered.len() - 1);
+            } else if btn & CROSS != 0 {
+                let m = self.detected_matches[self.my_files_filtered[self.my_files_idx]].clone();
+                let app = self.catalog_items[m.app_idx].clone();
+                if let Some(lib_pos) = self.is_installed_app(&app.id) {
+                    let notes = if let Some(g) = self.games.get_mut(lib_pos) {
+                        library::auto_link_game_inputs(g, Some(&m.matched_copy), m.matched_keys.as_deref())
+                    } else {
+                        Vec::new()
+                    };
+                    if !notes.is_empty() {
+                        self.status_msg = notes.join(" · ");
+                    }
+                    self.lib_idx = lib_pos;
+                    if !self.games[lib_pos].needs_pc_build()
+                        && (self.games[lib_pos].needs_setup() || self.games[lib_pos].needs_prepare())
+                    {
+                        self.open_setup_wizard(lib_pos);
+                    } else {
+                        self.tab = Tab::Library;
+                    }
+                    return;
+                }
+                if self.installer.is_busy() {
+                    self.status_msg = match self.lang() {
+                        Lang::Pl => "Trwa juz pobieranie innej gry.".into(),
+                        _ => "An installation is already in progress.".into(),
+                    };
+                    return;
+                }
+                self.pending_autolink = Some((app.id.clone(), m.matched_copy.clone(), m.matched_keys.clone()));
+                match self.installer.start_install(
+                    app.clone(),
+                    PathBuf::from(&self.ui.install_root),
+                    self.ui.auto_backup_saves,
+                ) {
+                    Ok(()) => {
+                        self.status_msg = match self.lang() {
+                            Lang::Pl => format!("Pobieranie {} (automatycznie podlaczy {})...", app.display_name(), m.matched_copy_name),
+                            _ => format!("Installing {} (will auto-link {})...", app.display_name(), m.matched_copy_name),
+                        };
+                    }
+                    Err(e) => {
+                        self.pending_autolink = None;
+                        self.status_msg = e;
+                    }
+                }
             }
         }
 
@@ -1549,6 +1688,7 @@ mod win_ui {
                                 self.paths.push(s.clone());
                                 let _ = config::save_paths(&config::paths_file(), &self.paths);
                                 self.reload_library();
+                                self.spawn_local_files_scan();
                                 self.status_msg = format!("Added scan folder: {s}");
                             }
                             self.screen = Screen::ScanFolders;
@@ -1611,6 +1751,14 @@ mod win_ui {
                     self.catalog_items = guard.clone();
                 }
                 self.rebuild_catalog_filter();
+                self.rebuild_my_files_matches();
+                needs_redraw = true;
+            }
+            if self.local_scan_dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                if let Ok(guard) = self.local_index_shared.lock() {
+                    self.local_index = guard.clone();
+                }
+                self.rebuild_my_files_matches();
                 needs_redraw = true;
             }
             if self.art.take_dirty() {
@@ -1622,25 +1770,46 @@ mod win_ui {
             if self.installer.take_completed() {
                 let snap = self.installer.snapshot();
                 if let Some(err) = snap.error {
+                    self.pending_autolink = None;
                     self.status_msg = format!("Install failed ({}): {err}", snap.app_name);
                 } else {
                     self.reload_library();
                     if let Some(pos) = self.is_installed_app(&snap.app_id) {
                         self.lib_idx = pos;
+                        // Automatically link detected local game copy + prod.keys if matched!
+                        let auto_pair = match self.pending_autolink.take() {
+                            Some((id, cp, kp)) if id.eq_ignore_ascii_case(&snap.app_id) => Some((cp, kp)),
+                            _ => self.detected_matches.iter().find(|m| {
+                                self.catalog_items
+                                    .get(m.app_idx)
+                                    .is_some_and(|a| a.id.eq_ignore_ascii_case(&snap.app_id))
+                            }).map(|m| (m.matched_copy.clone(), m.matched_keys.clone())),
+                        };
+                        let mut linked_notes = Vec::new();
+                        if let Some((cp, kp)) = auto_pair {
+                            if let Some(g) = self.games.get_mut(pos) {
+                                linked_notes = library::auto_link_game_inputs(g, Some(&cp), kp.as_deref());
+                            }
+                        }
+                        let note_suffix = if linked_notes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", linked_notes.join(", "))
+                        };
                         let needs_wiz = !self.games[pos].needs_pc_build()
                             && (self.games[pos].needs_setup() || self.games[pos].needs_prepare());
                         if needs_wiz {
                             self.status_msg = match self.lang() {
-                                Lang::Pl => format!("Zainstalowano {}! Kontynuuj w kreatorze.", snap.app_name),
-                                _ => format!("Installed {}! Follow the Setup Wizard to finish.", snap.app_name),
+                                Lang::Pl => format!("Zainstalowano {}{note_suffix}! Kontynuuj w kreatorze.", snap.app_name),
+                                _ => format!("Installed {}{note_suffix}! Follow the Setup Wizard to finish.", snap.app_name),
                             };
                             self.open_setup_wizard(pos);
                         } else {
                             self.tab = Tab::Library;
                             self.screen = Screen::Main;
                             self.status_msg = match self.lang() {
-                                Lang::Pl => format!("Zainstalowano {}! Nacisnij X aby grac.", snap.app_name),
-                                _ => format!("Installed {}! Press X to play.", snap.app_name),
+                                Lang::Pl => format!("Zainstalowano {}{note_suffix}! Nacisnij X aby grac.", snap.app_name),
+                                _ => format!("Installed {}{note_suffix}! Press X to play.", snap.app_name),
                             };
                         }
                     } else {
@@ -2068,18 +2237,33 @@ mod win_ui {
 
         // Tabs bar with explicit [L1] ... [R1] bumper pills
         let lang = app.lang();
-        let mut tx = 384;
+        let mut tx = 356;
         let l1w = draw_key_pill(dc, fonts.small, tx, 30, 30, "L1");
-        tx += l1w + 10;
+        tx += l1w + 8;
         for tab in Tab::ALL {
             let label = match tab {
-                Tab::Library => tr(lang, "Library"),
-                Tab::Discover => tr(lang, "Discover"),
-                Tab::WebQr => tr(lang, "Web Companion"),
-                Tab::Settings => tr(lang, "Settings"),
+                Tab::Library => tr(lang, "Library").to_owned(),
+                Tab::MyFiles => {
+                    let n = app.my_files_filtered.len();
+                    if n > 0 {
+                        format!("{} ({n})", tr(lang, "My Files"))
+                    } else {
+                        tr(lang, "My Files").to_owned()
+                    }
+                }
+                Tab::Discover => tr(lang, "Discover").to_owned(),
+                Tab::WebQr => tr(lang, "Web Companion").to_owned(),
+                Tab::Settings => tr(lang, "Settings").to_owned(),
             };
             let active = app.screen == Screen::Main && app.tab == tab;
-            let tw = (label.len() as i32 * 13 + 38).max(122);
+            let tw = (label.len() as i32 * 12 + 30).max(112);
+            let accent_border = if !active && tab == Tab::MyFiles && !app.my_files_filtered.is_empty() {
+                th.cyan
+            } else if active {
+                th.mint
+            } else {
+                th.border
+            };
             round_card(
                 dc,
                 tx,
@@ -2088,12 +2272,12 @@ mod win_ui {
                 48,
                 10,
                 if active { th.mint } else { th.card },
-                if active { th.mint } else { th.border },
+                accent_border,
             );
             draw_text(
                 dc,
                 fonts.bold,
-                label,
+                &label,
                 tx,
                 21,
                 tw,
@@ -2101,7 +2285,7 @@ mod win_ui {
                 if active { th.bg } else { th.snow },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
-            tx += tw + 10;
+            tx += tw + 8;
         }
         let _ = draw_key_pill(dc, fonts.small, tx, 30, 30, "R1");
 
@@ -2109,10 +2293,10 @@ mod win_ui {
         draw_text(
             dc,
             fonts.small,
-            &format!("PS5 {} · {}", config::TITLE_ID, app.storage_line),
-            w - 520,
+            &app.storage_line,
+            w - 430,
             25,
-            476,
+            390,
             40,
             th.muted,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -2155,6 +2339,7 @@ mod win_ui {
         match app.screen {
             Screen::Main => match app.tab {
                 Tab::Library => paint_library(dc, w, top_y, content_h, app, &fonts, &th),
+                Tab::MyFiles => paint_my_files(dc, w, top_y, content_h, app, &fonts, &th),
                 Tab::Discover => {
                     paint_discover(dc, w, top_y, content_h, app, &fonts, &th);
                     if app.osk.active {
@@ -2203,6 +2388,13 @@ mod win_ui {
                     (LegendKey::Btn(PsBtn::Cross), tr(lang, "Play")),
                     (LegendKey::Btn(PsBtn::Triangle), tr(lang, "Game Options")),
                     (LegendKey::Btn(PsBtn::Square), tr(lang, "Favorite")),
+                    (LegendKey::Btn(PsBtn::Circle), tr(lang, "Exit")),
+                ],
+                Tab::MyFiles => vec![
+                    (LegendKey::Pill("L1/R1"), tr(lang, "Tabs")),
+                    (LegendKey::Btn(PsBtn::Cross), tr(lang, "Install")),
+                    (LegendKey::Btn(PsBtn::Triangle), tr(lang, "Rescan Drives")),
+                    (LegendKey::Btn(PsBtn::Square), tr(lang, if app.my_files_ps5_only { "PS5 Ready Only" } else { "All Catalog" })),
                     (LegendKey::Btn(PsBtn::Circle), tr(lang, "Exit")),
                 ],
                 Tab::Discover => vec![
@@ -2414,6 +2606,190 @@ mod win_ui {
             tr(lang, "CONTROLS, GRAPHICS & FILES").to_owned()
         };
         draw_cta_button(dc, fonts, right_x + 24, btn2_y, btn_w, 52, Some(PsBtn::Triangle), &sec_label, rgb(28, 46, 58), th.border, th.snow);
+    }
+
+    unsafe fn paint_my_files(dc: HDC, w: i32, top_y: i32, content_h: i32, app: &AppState, fonts: &Fonts, th: &Theme) {
+        let lang = app.lang();
+        let scanning = app.local_scanning.load(std::sync::atomic::Ordering::Acquire);
+
+        // Top action & summary bar
+        let rw = 240;
+        round_card(dc, 44, top_y, rw, 42, 10, th.card, th.cyan);
+        draw_ps_icon(dc, 66, top_y + 21, 13, PsBtn::Triangle);
+        draw_text(dc, fonts.bold, tr(lang, "Rescan Drives"), 88, top_y, rw - 98, 42, th.cyan, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        let fx = 44 + rw + 14;
+        let fw = 270;
+        round_card(
+            dc,
+            fx,
+            top_y,
+            fw,
+            42,
+            10,
+            if app.my_files_ps5_only { rgb(20, 62, 48) } else { rgb(66, 48, 22) },
+            if app.my_files_ps5_only { th.mint } else { th.warn },
+        );
+        draw_ps_icon(dc, fx + 22, top_y + 21, 13, PsBtn::Square);
+        draw_text(
+            dc,
+            fonts.bold,
+            tr(lang, if app.my_files_ps5_only { "PS5 Ready Only" } else { "All Catalog" }),
+            fx + 44,
+            top_y,
+            fw - 54,
+            42,
+            if app.my_files_ps5_only { th.mint } else { th.warn },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let keys_note = if app.local_index.prod_keys.is_some() {
+            " · prod.keys OK"
+        } else {
+            ""
+        };
+        let summary = if scanning {
+            tr(lang, "Scanning USB & PS5 drives...").to_owned()
+        } else {
+            format!(
+                "{} local files{keys_note} · {} matches",
+                app.local_index.copies.len(),
+                app.my_files_filtered.len()
+            )
+        };
+        draw_text(dc, fonts.small, &summary, fx + fw + 16, top_y, w - (fx + fw + 60), 42, th.muted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        let list_y = top_y + 54;
+        let list_h = content_h - 54;
+
+        if app.my_files_filtered.is_empty() {
+            round_card(dc, 100, list_y + 60, w - 200, 230, 14, th.card, th.border);
+            let (title, body) = if scanning {
+                (tr(lang, "Scanning USB & PS5 drives..."), "")
+            } else if !app.detected_matches.is_empty() && app.my_files_ps5_only {
+                (
+                    tr(lang, "Local files found, but matching titles require PC build (press Square to show all)."),
+                    "",
+                )
+            } else {
+                (
+                    tr(lang, "No game copies detected on USB / PS5 yet."),
+                    tr(lang, "Copy ROMs, ISOs, .nup, .xci or Xbox folders to D:\\recompgames or E:\\roms, then press Triangle to rescan."),
+                )
+            };
+            draw_text(dc, fonts.heading, title, 140, list_y + 110, w - 280, 68, th.snow, DT_CENTER | DT_WORDBREAK);
+            if !body.is_empty() {
+                draw_text(dc, fonts.body, body, 140, list_y + 188, w - 280, 74, th.muted, DT_CENTER | DT_WORDBREAK);
+            }
+            return;
+        }
+
+        let left_w = (w - 112) * 56 / 100;
+        let right_x = 44 + left_w + 24;
+        let right_w = w - right_x - 44;
+        let start = (app.my_files_idx / LIST_ROWS) * LIST_ROWS;
+        let row_h = ((list_h - 14) / LIST_ROWS as i32).clamp(68, 92);
+
+        for slot in 0..LIST_ROWS {
+            let fidx = start + slot;
+            if fidx >= app.my_files_filtered.len() {
+                break;
+            }
+            let m = &app.detected_matches[app.my_files_filtered[fidx]];
+            let item = &app.catalog_items[m.app_idx];
+            let ry = list_y + slot as i32 * (row_h + 7);
+            let sel = fidx == app.my_files_idx;
+            round_card(dc, 44, ry, left_w, row_h, 12, if sel { th.card_sel } else { th.card }, if sel { th.mint } else { th.border });
+            if sel {
+                fill_rect_rgb(dc, 44, ry + 8, 6, row_h - 16, th.mint);
+            }
+            draw_text(dc, fonts.bold, item.display_name(), 68, ry + 9, left_w - 220, 30, th.snow, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_text(
+                dc,
+                fonts.small,
+                &format!("{}  ·  {}", m.reason, m.matched_copy_name),
+                68,
+                ry + 42,
+                left_w - 220,
+                26,
+                th.cyan,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let (blbl, bbg, bfg) = if app.is_installed_app(&item.id).is_some() {
+                (tr(lang, "Installed"), rgb(20, 68, 52), th.mint)
+            } else if m.ps5_ready {
+                (tr(lang, "PS5 READY"), rgb(24, 52, 64), th.cyan)
+            } else {
+                (tr(lang, "PC SETUP"), rgb(86, 32, 42), th.danger)
+            };
+            let _ = draw_badge(dc, fonts.small, blbl, 44 + left_w - 156, ry + (row_h - 28) / 2, bbg, bfg);
+        }
+
+        // Right preview card showing matched local file + keys + 1-click Install & Auto-Link CTA
+        let m = &app.detected_matches[app.my_files_filtered[app.my_files_idx]];
+        let item = &app.catalog_items[m.app_idx];
+        round_card(dc, right_x, list_y, right_w, list_h, 14, th.card, th.border);
+
+        let art_h = (list_h * 34 / 100).clamp(160, 240);
+        let url = item.cover_url();
+        if let Some(img) = app.art.get_or_fetch(&url) {
+            draw_dib(dc, &img, right_x + 24, list_y + 18, right_w - 48, art_h);
+        } else {
+            round_card(dc, right_x + 24, list_y + 18, right_w - 48, art_h, 12, rgb(17, 27, 34), th.border);
+            draw_text(dc, fonts.heading, item.display_name(), right_x + 44, list_y + art_h / 2 - 20, right_w - 88, 70, th.muted, DT_CENTER | DT_WORDBREAK);
+        }
+
+        let mut iy = list_y + art_h + 26;
+        draw_text(dc, fonts.heading, item.display_name(), right_x + 24, iy, right_w - 48, 36, th.snow, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        iy += 42;
+
+        let mut bx = right_x + 24;
+        if m.ps5_ready {
+            bx += draw_badge(dc, fonts.small, tr(lang, "PS5 READY"), bx, iy, rgb(20, 68, 52), th.mint);
+        } else {
+            bx += draw_badge(dc, fonts.small, tr(lang, "PC SETUP"), bx, iy, rgb(86, 32, 42), th.danger);
+        }
+        bx += draw_badge(dc, fonts.small, &m.reason, bx, iy, rgb(24, 52, 64), th.cyan);
+        let _ = bx;
+        iy += 40;
+
+        // Highlighted "Matched on your PS5" card
+        let box_h = if m.matched_keys.is_some() { 114 } else { 86 };
+        round_card(dc, right_x + 24, iy, right_w - 48, box_h, 10, th.bg, th.cyan);
+        draw_text(dc, fonts.small, tr(lang, "Matched on your PS5"), right_x + 38, iy + 8, right_w - 76, 22, th.mint, DT_LEFT | DT_SINGLELINE);
+        draw_text(
+            dc,
+            fonts.mono,
+            &m.matched_copy.to_string_lossy(),
+            right_x + 38,
+            iy + 34,
+            right_w - 76,
+            42,
+            th.snow,
+            DT_LEFT | DT_WORDBREAK,
+        );
+        if let Some(kp) = &m.matched_keys {
+            draw_text(
+                dc,
+                fonts.small,
+                &format!("✓ Keys: {}", kp.display()),
+                right_x + 38,
+                iy + 82,
+                right_w - 76,
+                24,
+                th.mint,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
+        let cta_y = list_y + list_h - 68;
+        if app.is_installed_app(&item.id).is_some() {
+            draw_cta_button(dc, fonts, right_x + 24, cta_y, right_w - 48, 54, Some(PsBtn::Cross), tr(lang, "AUTO-LINK & OPEN"), rgb(24, 62, 74), th.cyan, th.snow);
+        } else if m.ps5_ready {
+            draw_cta_button(dc, fonts, right_x + 24, cta_y, right_w - 48, 54, Some(PsBtn::Cross), tr(lang, "INSTALL & AUTO-LINK MY FILE"), th.mint, th.mint, th.bg);
+        } else {
+            draw_cta_button(dc, fonts, right_x + 24, cta_y, right_w - 48, 54, Some(PsBtn::Cross), tr(lang, "INSTALL (NEEDS PC BUILD)"), rgb(76, 50, 22), th.warn, th.snow);
+        }
     }
 
     unsafe fn paint_discover(dc: HDC, w: i32, top_y: i32, content_h: i32, app: &AppState, fonts: &Fonts, th: &Theme) {

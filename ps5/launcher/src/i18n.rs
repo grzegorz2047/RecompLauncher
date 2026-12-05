@@ -62,9 +62,20 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         Lang::Pl => match key {
             // Tabs & core navigation
             "Library" => "Biblioteka",
+            "My Files" => "Z moich plikow",
             "Discover" => "Katalog",
             "Web Companion" => "Panel WWW",
             "Settings" => "Ustawienia",
+            "Rescan Drives" => "Skanuj dyski",
+            "Scanning USB & PS5 drives..." => "Skanowanie dyskow PS5 i USB...",
+            "Matched on your PS5" => "Wykryto na Twoim PS5",
+            "INSTALL & AUTO-LINK MY FILE" => "ZAINSTALUJ I PODLACZ MOJ PLIK",
+            "AUTO-LINK & OPEN" => "PODLACZ PLIK I OTWORZ",
+            "No game copies detected on USB / PS5 yet." => "Nie wykryto jeszcze kopii gier na USB ani dysku PS5.",
+            "Copy ROMs, ISOs, .nup, .xci or Xbox folders to D:\\recompgames or E:\\roms, then press Triangle to rescan." =>
+                "Skopiuj pliki ROM, ISO, .nup, .xci lub foldery Xbox do D:\\recompgames lub E:\\roms i nacisnij Trojkat.",
+            "Local files found, but matching titles require PC build (press Square to show all)." =>
+                "Wykryto Twoje pliki, ale dopasowane rekompilacje wymagaja kompilacji na PC (nacisnij Kwadrat aby pokazac wszystkie).",
             "Tabs" => "Zakladki",
             "System" => "System",
             "Back" => "Wstecz",
@@ -263,6 +274,7 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         },
         Lang::Pt => match key {
             "Library" => "Biblioteca",
+            "My Files" => "Meus Arquivos",
             "Discover" => "Catalogo",
             "Web Companion" => "Painel Web",
             "Settings" => "Configuracoes",
@@ -316,6 +328,7 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
         },
         Lang::Es => match key {
             "Library" => "Biblioteca",
+            "My Files" => "Mis Archivos",
             "Discover" => "Catalogo",
             "Web Companion" => "Panel Web",
             "Settings" => "Ajustes",

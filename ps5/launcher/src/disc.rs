@@ -1,12 +1,20 @@
 //! Pure-Rust Xbox/Xbox 360 (XDVDFS) and PS2/PSP/PC (ISO 9660) disc image reader & unpacker,
-//! ROM/disc header ID detector (N64, GC/Wii, GBA, NDS, PS1/PS2/PSP, Xbox), and PS5 storage
-//! auto-scanner (`E:\` USB, `D:\` external, `F:\` internal). Zero external tools or subprocesses.
+//! Switch/Switch 2 `.nup` build ID reader, ROM/disc header ID detector (N64, GC/Wii, GBA, PS1/PS2/PSP),
+//! PS5 storage scanner (`E:\` USB, `D:\` external, `F:\` internal), and reverse catalog matcher
+//! ("From My Files" — automatically detects which catalog recomps match the player's local copies).
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
+
+use crate::catalog::{CatalogApp, Ps5Compat};
+
 const SECTOR: u64 = 2048;
+const NSO_HEAD: usize = 0x60;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
 struct DiscEntry {
     path: PathBuf,
@@ -36,6 +44,19 @@ fn safe_name(name: &str) -> Option<String> {
 
 fn u32le(b: &[u8], i: usize) -> u64 {
     u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as u64
+}
+
+fn u64le(b: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes([
+        b[i],
+        b[i + 1],
+        b[i + 2],
+        b[i + 3],
+        b[i + 4],
+        b[i + 5],
+        b[i + 6],
+        b[i + 7],
+    ])
 }
 
 fn xdvdfs_base(f: &mut File) -> Option<(u64, u64, u64)> {
@@ -211,67 +232,63 @@ pub fn unpack_disc_image(image: &Path, kind: &str, dest: &Path) -> Result<u64, S
     Ok(total)
 }
 
-/// Fast root-only check: does this ISO9660 image contain a file matching `needle` (case-insensitive)?
-pub fn iso9660_has_root_entry(image: &Path, needle: &str) -> bool {
-    let Ok(mut f) = File::open(image) else {
-        return false;
-    };
-    let Ok(pvd) = read_at(&mut f, 16 * SECTOR, 2048) else {
-        return false;
-    };
+/// Read lowercase top-level entry names from an ISO 9660 disc image (fast single-sector read).
+pub fn iso9660_root_names(image: &Path) -> Option<Vec<String>> {
+    let mut f = File::open(image).ok()?;
+    let pvd = read_at(&mut f, 16 * SECTOR, 2048).ok()?;
     if &pvd[1..6] != b"CD001" {
-        return false;
+        return None;
     }
     let root = &pvd[156..190];
     let lba = u32le(root, 2);
-    let size = u32le(root, 10).min(256 * 1024);
-    let Ok(d) = read_at(&mut f, lba * SECTOR, size as usize) else {
-        return false;
-    };
-    let want = needle.trim().trim_start_matches(['/', '\\']).to_ascii_lowercase();
+    let size = u32le(root, 10).min(128 * 1024);
+    let d = read_at(&mut f, lba * SECTOR, size as usize).ok()?;
+    let mut names = Vec::new();
     let mut i = 0usize;
-    while i < d.len() {
+    while i + 33 <= d.len() && names.len() < 128 {
         let len = d[i] as usize;
         if len == 0 {
             i = (i / SECTOR as usize + 1) * SECTOR as usize;
             continue;
         }
-        if i + 33 > d.len() || i + len > d.len() {
+        if i + len > d.len() {
             break;
         }
         let nl = d[i + 32] as usize;
         let raw = &d[i + 33..(i + 33 + nl).min(d.len())];
-        let name = String::from_utf8_lossy(raw)
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if name == want {
-            return true;
+        if !(nl == 1 && (raw[0] == 0 || raw[0] == 1)) {
+            let name = String::from_utf8_lossy(raw)
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !name.is_empty() {
+                names.push(name);
+            }
         }
         i += len;
     }
-    false
+    Some(names)
 }
 
-/// Fast root-only check: is this an Xbox/X360 XDVDFS image (and optionally contains `needle`)?
-pub fn xdvdfs_has_root_entry(image: &Path, needle: &str) -> bool {
-    let Ok(mut f) = File::open(image) else {
-        return false;
-    };
-    let Some((base, sector, size)) = xdvdfs_base(&mut f) else {
-        return false;
-    };
-    if needle.trim().is_empty() {
-        return true;
-    }
+/// Fast root-only check: does this ISO9660 image contain a file matching `needle` (case-insensitive)?
+pub fn iso9660_has_root_entry(image: &Path, needle: &str) -> bool {
     let want = needle.trim().trim_start_matches(['/', '\\']).to_ascii_lowercase();
-    let Ok(t) = read_at(&mut f, base + sector * SECTOR, size.min(512 * 1024) as usize) else {
-        return false;
-    };
+    if want.is_empty() {
+        return iso9660_root_names(image).is_some();
+    }
+    iso9660_root_names(image).is_some_and(|list| list.iter().any(|n| n == &want))
+}
+
+/// Read lowercase top-level entry names from an Xbox / Xbox 360 XDVDFS disc image.
+pub fn xdvdfs_root_names(image: &Path) -> Option<Vec<String>> {
+    let mut f = File::open(image).ok()?;
+    let (base, sector, size) = xdvdfs_base(&mut f)?;
+    let t = read_at(&mut f, base + sector * SECTOR, size.min(256 * 1024) as usize).ok()?;
+    let mut names = Vec::new();
     let mut pos = 0usize;
-    while pos + 14 <= t.len() {
+    while pos + 14 <= t.len() && names.len() < 128 {
         if t[pos] == 0xFF && t[pos + 1] == 0xFF {
             pos = (pos / SECTOR as usize + 1) * SECTOR as usize;
             continue;
@@ -283,15 +300,110 @@ pub fn xdvdfs_has_root_entry(image: &Path, needle: &str) -> bool {
         let name = String::from_utf8_lossy(&t[pos + 14..pos + 14 + nl])
             .trim()
             .to_ascii_lowercase();
-        if name == want {
-            return true;
+        if !name.is_empty() {
+            names.push(name);
         }
         pos = (pos + 14 + nl + 3) & !3;
     }
-    false
+    Some(names)
 }
 
-/// Fast header probe returning a game/cartridge/disc ID string if recognized (N64, GC/Wii, GBA, NDS, ISO9660 serial).
+/// Fast root-only check: is this an Xbox/X360 XDVDFS image (and optionally contains `needle`)?
+pub fn xdvdfs_has_root_entry(image: &Path, needle: &str) -> bool {
+    let want = needle.trim().trim_start_matches(['/', '\\']).to_ascii_lowercase();
+    if want.is_empty() {
+        return xdvdfs_root_names(image).is_some();
+    }
+    xdvdfs_root_names(image).is_some_and(|list| list.iter().any(|n| n == &want))
+}
+
+/// Pure-Rust Nintendo Switch / Switch 2 `.nup` package build ID reader (reads only TOC + first 0x60 bytes of `exefs/main`).
+pub fn probe_nup_build_id(path: &Path) -> Option<String> {
+    if path.is_dir() {
+        let main = path.join("exefs").join("main");
+        let mut f = File::open(&main).ok()?;
+        let h = read_at(&mut f, 0, NSO_HEAD).ok()?;
+        if &h[..4] == b"NSO0" {
+            return Some(hex::encode(&h[0x40..0x60]));
+        }
+        return None;
+    }
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let head = read_at(&mut f, 0, 0x80).ok()?;
+    if &head[..4] != b"NUP\x01" {
+        return None;
+    }
+    let toc = read_at(&mut f, 0x80, 0x30).ok()?;
+    if &toc[..4] != b"TOC\x01" {
+        return None;
+    }
+    let nt = u32le(&toc, 4);
+    let (nd, nf, soff, ssz) = (u64le(&toc, 8), u64le(&toc, 16), u64le(&toc, 24), u64le(&toc, 32));
+    if nt == 0 || nt > 64 || nd == 0 || nd > (1 << 24) || nf > (1 << 24) || soff > len || ssz > len {
+        return None;
+    }
+    let titles = read_at(&mut f, 0xb0, (nt * 0x40) as usize).ok()?;
+    let mut newest: Option<(u32, u32)> = None;
+    for i in 0..nt as usize {
+        let exefs = u32le(&titles, i * 0x40 + 12) as u32;
+        let version = u32le(&titles, i * 0x40 + 20) as u32;
+        if newest.is_none_or(|(_, v)| version > v) {
+            newest = Some((exefs, version));
+        }
+    }
+    let exefs = newest?.0;
+    if exefs == u32::MAX || exefs as u64 >= nd {
+        return None;
+    }
+    let dirs_at = 0xb0 + 0x40 * nt;
+    let files_at = dirs_at + 24 * nd;
+    let kids_at = files_at + 80 * nf;
+    let strings_at = 0x80 + soff;
+    let dir = read_at(&mut f, dirs_at + 24 * exefs as u64, 24).ok()?;
+    let (first, count) = (u32le(&dir, 8), u32le(&dir, 12));
+    if count > 4096 || kids_at > strings_at || first + count > (strings_at - kids_at) / 4 {
+        return None;
+    }
+    let kids = read_at(&mut f, kids_at + 4 * first, (count * 4) as usize).ok()?;
+    for k in 0..count as usize {
+        let node = u32le(&kids, k * 4);
+        if node < nd || node >= nd + nf {
+            continue;
+        }
+        let rec = read_at(&mut f, files_at + 80 * (node - nd), 80).ok()?;
+        let (name_off, name_len) = (u32le(&rec, 0), u32le(&rec, 4));
+        if name_len != 4 || name_off + name_len > ssz {
+            continue;
+        }
+        if read_at(&mut f, strings_at + name_off, 4).ok().as_deref() != Some(b"main") {
+            continue;
+        }
+        let (size, off, stored, codec) = (u64le(&rec, 8), u64le(&rec, 16), u64le(&rec, 24), rec[64]);
+        if off >= len {
+            return None;
+        }
+        let first4 = read_at(&mut f, off, 4).ok()?;
+        if codec == 0 && &first4[..4] == b"NSO0" {
+            let h = read_at(&mut f, off, NSO_HEAD).ok()?;
+            return Some(hex::encode(&h[0x40..0x60]));
+        }
+        if codec == 1 || first4[..4] == ZSTD_MAGIC {
+            let limit = if codec == 1 { stored } else { size.saturating_add(1 << 16) }.min(len - off);
+            f.seek(SeekFrom::Start(off)).ok()?;
+            let mut dec = zstd::stream::read::Decoder::new(std::io::Read::by_ref(&mut f).take(limit)).ok()?;
+            let mut h = [0u8; NSO_HEAD];
+            dec.read_exact(&mut h).ok()?;
+            if &h[..4] == b"NSO0" {
+                return Some(hex::encode(&h[0x40..0x60]));
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Fast header probe returning a game/cartridge/disc ID string if recognized (N64, GC/Wii, GBA, PS1/PS2/PSP ISO9660).
 pub fn probe_rom_or_disc_id(path: &Path) -> Option<String> {
     let mut f = File::open(path).ok()?;
     let mut hdr = [0u8; 512];
@@ -345,42 +457,18 @@ pub fn probe_rom_or_disc_id(path: &Path) -> Option<String> {
     }
 
     // ISO 9660 volume / root serial (SLUS_..., SLES_..., SCUS_..., etc.)
-    if let Ok(pvd) = read_at(&mut f, 16 * SECTOR, 2048) {
-        if &pvd[1..6] == b"CD001" {
-            let root = &pvd[156..190];
-            let lba = u32le(root, 2);
-            let sz = u32le(root, 10).min(65536);
-            if let Ok(d) = read_at(&mut f, lba * SECTOR, sz as usize) {
-                let mut i = 0usize;
-                while i + 33 <= d.len() {
-                    let len = d[i] as usize;
-                    if len == 0 {
-                        i = (i / SECTOR as usize + 1) * SECTOR as usize;
-                        continue;
-                    }
-                    if i + len > d.len() {
-                        break;
-                    }
-                    let nl = d[i + 32] as usize;
-                    let raw = &d[i + 33..(i + 33 + nl).min(d.len())];
-                    let name = String::from_utf8_lossy(raw)
-                        .split(';')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_uppercase();
-                    if name.len() >= 10
-                        && (name.starts_with("SLUS_")
-                            || name.starts_with("SLES_")
-                            || name.starts_with("SCUS_")
-                            || name.starts_with("SCES_")
-                            || name.starts_with("SLPM_")
-                            || name.starts_with("SLPS_"))
-                    {
-                        return Some(name);
-                    }
-                    i += len;
-                }
+    if let Some(names) = iso9660_root_names(path) {
+        for raw in names {
+            let up = raw.to_ascii_uppercase();
+            if up.len() >= 10
+                && (up.starts_with("SLUS_")
+                    || up.starts_with("SLES_")
+                    || up.starts_with("SCUS_")
+                    || up.starts_with("SCES_")
+                    || up.starts_with("SLPM_")
+                    || up.starts_with("SLPS_"))
+            {
+                return Some(up);
             }
         }
     }
@@ -388,75 +476,128 @@ pub fn probe_rom_or_disc_id(path: &Path) -> Option<String> {
     None
 }
 
+// ---- Local Storage Fingerprinter & Reverse Catalog Matcher -----------------
+
 #[derive(Debug, Clone)]
-pub struct AutoMatchCandidate {
+pub struct LocalGameCopy {
     pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub ext: String,
+    pub platform_hint: String,
+    pub rom_id: Option<String>,
+    pub nup_build_id: Option<String>,
+    pub iso9660_roots: Vec<String>,
+    pub xdvdfs_roots: Vec<String>,
+    pub dir_entries: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalStorageIndex {
+    pub copies: Vec<LocalGameCopy>,
+    pub prod_keys: Option<PathBuf>,
+    pub title_keys: Option<PathBuf>,
+}
+
+impl Default for LocalStorageIndex {
+    fn default() -> Self {
+        Self {
+            copies: Vec::new(),
+            prod_keys: None,
+            title_keys: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedCatalogMatch {
+    pub app_idx: usize,
+    pub matched_copy: PathBuf,
+    pub matched_copy_name: String,
+    pub matched_keys: Option<PathBuf>,
     pub score: i32,
     pub reason: String,
-    pub size: u64,
+    pub ps5_ready: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct MatchSpec {
-    pub game_name: String,
-    pub extensions: Vec<String>,
-    pub accepts_folder: bool,
-    pub check_file: String,
-    pub check_iso9660: String,
-    pub check_xdvdfs: String,
-    pub check_ids: Vec<String>,
-    pub check_n64_id: String,
-}
-
-/// Automatically scan PS5 USB (`E:\`), external NVMe (`D:\`), and internal storage (`F:\`, uploads)
-/// for ROMs/ISOs/folders matching `spec`. Ranked best match first!
-pub fn auto_scan_storage(spec: &MatchSpec) -> Vec<AutoMatchCandidate> {
-    let roots = [
+fn default_copy_scan_roots(extra_roots: &[String]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen = HashSet::new();
+    let defaults = [
+        r"D:\recompgames",
+        r"D:\roms",
+        r"D:\games",
+        r"D:\xbox360",
+        r"D:\recomps-uploads",
         r"E:\",
         r"E:\roms",
         r"E:\recompgames",
-        r"D:\roms",
-        r"D:\recompgames",
-        r"D:\games",
-        r"D:\recomps-uploads",
+        r"E:\xbox360",
         r"F:\roms",
         r"F:\recompgames",
         r"C:\RecompLauncher\uploads",
     ];
-
-    let game_words: Vec<String> = spec
-        .game_name
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| w.len() >= 3 && !matches!(*w, "the" | "and" | "recomp" | "recompiled" | "edition" | "port"))
-        .map(str::to_owned)
-        .collect();
-
-    let mut found = Vec::new();
-    let mut visited = std::collections::HashSet::new();
-
-    for root_str in roots {
-        let root = Path::new(root_str);
-        if !root.is_dir() {
-            continue;
+    for s in defaults.iter().copied().chain(extra_roots.iter().map(String::as_str)) {
+        let p = PathBuf::from(s);
+        let key = s.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if p.is_dir() && seen.insert(key) {
+            out.push(p);
         }
-        scan_dir_for_matches(root, 0, spec, &game_words, &mut visited, &mut found);
     }
-
-    found.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-    found.truncate(24);
-    found
+    out
 }
 
-fn scan_dir_for_matches(
+fn is_ignored_storage_dir(name_low: &str) -> bool {
+    name_low.starts_with('.')
+        || name_low.starts_with('$')
+        || name_low.starts_with("ppsa")
+        || name_low.starts_with("firmware")
+        || matches!(
+            name_low,
+            "system volume information"
+                | "system_data"
+                | "user"
+                | "prosperostore"
+                | "windows"
+                | "logs"
+                | "cache"
+                | "homebrew"
+                | "recomps"
+                | "saves-backups"
+        )
+}
+
+/// Scan PS5 USB (`E:\`), external drive (`D:\recompgames`, etc.), internal storage (`F:\`), and uploads
+/// to build a fingerprinted index of all local ROMs, ISOs, `.nup`, `.xci`/`.nsp`, Xbox folders, and Switch keys.
+pub fn scan_local_storage(extra_roots: &[String]) -> LocalStorageIndex {
+    let mut index = LocalStorageIndex::default();
+    let mut visited = HashSet::new();
+
+    for root in default_copy_scan_roots(extra_roots) {
+        walk_local_storage(&root, 0, &mut visited, &mut index);
+    }
+
+    // Deduplicate identical filenames across D:\recompgames and E:\ (prefer D:\ fast NVMe/ext1 over E:\ USB)
+    index.copies.sort_by(|a, b| {
+        let rank = |p: &Path| {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            if s.starts_with("d:") { 0 } else if s.starts_with("c:") || s.starts_with("f:") { 1 } else { 2 }
+        };
+        rank(&a.path)
+            .cmp(&rank(&b.path))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    index
+}
+
+fn walk_local_storage(
     dir: &Path,
     depth: usize,
-    spec: &MatchSpec,
-    game_words: &[String],
-    visited: &mut std::collections::HashSet<String>,
-    out: &mut Vec<AutoMatchCandidate>,
+    visited: &mut HashSet<String>,
+    index: &mut LocalStorageIndex,
 ) {
-    if depth > 2 || out.len() >= 120 {
+    if depth > 2 || index.copies.len() >= 180 {
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
@@ -472,69 +613,572 @@ fn scan_dir_for_matches(
             continue;
         };
         let fname = entry.file_name().to_string_lossy().into_owned();
-        if fname.starts_with('.') || fname.starts_with('$') {
-            continue;
-        }
+        let fname_low = fname.to_ascii_lowercase();
+
         if meta.is_dir() {
-            // Check folder match (e.g. `check.file = "default.xex"`)
-            if spec.accepts_folder && !spec.check_file.is_empty() && p.join(&spec.check_file).exists() {
-                out.push(AutoMatchCandidate {
+            if is_ignored_storage_dir(&fname_low) {
+                continue;
+            }
+            // Inspect immediate directory contents to recognize extracted Xbox/Switch/PC game folders
+            let mut dir_entries = Vec::new();
+            if let Ok(sub_rd) = fs::read_dir(&p) {
+                for sub in sub_rd.flatten().take(64) {
+                    dir_entries.push(sub.file_name().to_string_lossy().to_ascii_lowercase());
+                }
+            }
+            let has_exefs = p.join("exefs").join("main").is_file();
+            let has_xex = dir_entries.iter().any(|n| n.ends_with(".xex") || n == "default.xbe");
+            let has_ps_boot = dir_entries.iter().any(|n| n == "system.cnf" || n == "psp_game");
+            let parent_is_console = dir
+                .file_name()
+                .map(|n| {
+                    let s = n.to_string_lossy().to_ascii_lowercase();
+                    matches!(s.as_str(), "xbox360" | "xbox" | "ps2" | "psp" | "switch" | "wiiu" | "gc" | "wii" | "recompgames")
+                })
+                .unwrap_or(false);
+
+            if has_exefs || has_xex || has_ps_boot || (parent_is_console && !dir_entries.is_empty() && !fname_low.contains("prodkeys")) {
+                let nup_build_id = if has_exefs { probe_nup_build_id(&p) } else { None };
+                let platform_hint = if has_exefs {
+                    "switch".into()
+                } else if dir_entries.iter().any(|n| n == "default.xbe") {
+                    "xbox".into()
+                } else if has_xex || dir.to_string_lossy().to_ascii_lowercase().contains("xbox") {
+                    "xbox".into()
+                } else if has_ps_boot {
+                    "ps2".into()
+                } else {
+                    String::new()
+                };
+                index.copies.push(LocalGameCopy {
                     path: p.clone(),
-                    score: 120,
-                    reason: format!("Folder contains {}", spec.check_file),
+                    name: fname.clone(),
+                    is_dir: true,
                     size: 0,
+                    ext: String::new(),
+                    platform_hint,
+                    rom_id: None,
+                    nup_build_id,
+                    iso9660_roots: Vec::new(),
+                    xdvdfs_roots: Vec::new(),
+                    dir_entries,
                 });
             }
-            let low = fname.to_ascii_lowercase();
-            if !matches!(low.as_str(), "system_data" | "user" | "prosperostore" | "windows" | "logs" | "cache") {
-                scan_dir_for_matches(&p, depth + 1, spec, game_words, visited, out);
+            walk_local_storage(&p, depth + 1, visited, index);
+            continue;
+        }
+
+        // Detect Switch prod.keys / title.keys anywhere under scan roots!
+        if fname_low == "prod.keys" {
+            if index.prod_keys.is_none() {
+                index.prod_keys = Some(p.clone());
+            }
+            continue;
+        }
+        if fname_low == "title.keys" {
+            if index.title_keys.is_none() {
+                index.title_keys = Some(p.clone());
             }
             continue;
         }
 
-        if meta.len() < 16 * 1024 {
-            continue; // skip tiny txt/ini files
+        // Skip tiny helper files and PS5 PPSA game dumps
+        if meta.len() < 16 * 1024 || fname_low.starts_with("ppsa") {
+            continue;
         }
         let ext = p
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-
-        // Filter to plausible ROM/disc/archive extensions unless spec explicitly names another extension
-        let known_media = matches!(
+        let is_media = matches!(
             ext.as_str(),
-            "iso" | "xiso" | "z64" | "n64" | "v64" | "gcm" | "rvz" | "wbfs" | "gcz"
-                | "chd" | "cue" | "bin" | "img" | "nsp" | "xci" | "nup" | "gba" | "nds"
-                | "sfc" | "smc" | "nes" | "md" | "gen" | "wad" | "pk3" | "zip" | "7z"
-                | "pkg" | "cso" | "zso" | "keys" | "xex"
+            "iso" | "xiso" | "nup" | "xci" | "nsp" | "z64" | "n64" | "v64"
+                | "gcm" | "rvz" | "wbfs" | "gcz" | "chd" | "cue" | "bin" | "img"
+                | "gba" | "nds" | "sfc" | "smc" | "nes" | "md" | "gen" | "wad"
+                | "pk3" | "cso" | "zso" | "xex" | "xbe"
         );
-        let ext_allowed = if !spec.extensions.is_empty() {
-            spec.extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext))
-        } else {
-            known_media
-        };
-        if !ext_allowed {
+        if !is_media {
             continue;
         }
 
-        let mut score = 10i32;
-        let mut reason = format!(".{ext}");
+        let mut iso9660_roots = Vec::new();
+        let mut xdvdfs_roots = Vec::new();
+        let mut nup_build_id = None;
+        let mut rom_id = None;
 
-        // 1. ISO9660 root entry check
-        if !spec.check_iso9660.is_empty() && ext == "iso" && iso9660_has_root_entry(&p, &spec.check_iso9660) {
-            score = 150;
-            reason = format!("ISO9660 OK ({})", spec.check_iso9660);
+        match ext.as_str() {
+            "nup" => {
+                nup_build_id = probe_nup_build_id(&p);
+            }
+            "iso" | "xiso" => {
+                if let Some(xr) = xdvdfs_root_names(&p) {
+                    xdvdfs_roots = xr;
+                } else if let Some(ir) = iso9660_root_names(&p) {
+                    for r in &ir {
+                        let up = r.to_ascii_uppercase();
+                        if up.len() >= 10
+                            && (up.starts_with("SLUS_")
+                                || up.starts_with("SLES_")
+                                || up.starts_with("SCUS_")
+                                || up.starts_with("SCES_")
+                                || up.starts_with("SLPM_")
+                                || up.starts_with("SLPS_"))
+                        {
+                            rom_id = Some(up);
+                            break;
+                        }
+                    }
+                    iso9660_roots = ir;
+                } else {
+                    rom_id = probe_rom_or_disc_id(&p);
+                }
+            }
+            "z64" | "v64" | "n64" | "gcm" | "gba" => {
+                rom_id = probe_rom_or_disc_id(&p);
+            }
+            _ => {}
         }
-        // 2. XDVDFS Xbox disc check
-        if !spec.check_xdvdfs.is_empty() && matches!(ext.as_str(), "iso" | "xiso") && xdvdfs_has_root_entry(&p, &spec.check_xdvdfs) {
-            score = 150;
-            reason = format!("Xbox ISO OK ({})", spec.check_xdvdfs);
+
+        let platform_hint = infer_platform_hint(&ext, &iso9660_roots, &xdvdfs_roots, rom_id.as_deref(), nup_build_id.is_some());
+
+        index.copies.push(LocalGameCopy {
+            path: p,
+            name: fname,
+            is_dir: false,
+            size: meta.len(),
+            ext,
+            platform_hint,
+            rom_id,
+            nup_build_id,
+            iso9660_roots,
+            xdvdfs_roots,
+            dir_entries: Vec::new(),
+        });
+    }
+}
+
+fn infer_platform_hint(
+    ext: &str,
+    iso_roots: &[String],
+    xdvdfs_roots: &[String],
+    rom_id: Option<&str>,
+    has_nup: bool,
+) -> String {
+    if has_nup || ext == "nup" {
+        return "switch2".into();
+    }
+    if matches!(ext, "xci" | "nsp") {
+        return "switch".into();
+    }
+    if matches!(ext, "z64" | "v64" | "n64") {
+        return "n64".into();
+    }
+    if matches!(ext, "gcm" | "rvz" | "wbfs" | "gcz") {
+        return "gc".into();
+    }
+    if matches!(ext, "cso" | "zso") {
+        return "psp".into();
+    }
+    if !xdvdfs_roots.is_empty() || matches!(ext, "xiso" | "xex" | "xbe") {
+        return "xbox".into();
+    }
+    if iso_roots.iter().any(|n| n == "psp_game") {
+        return "psp".into();
+    }
+    if iso_roots.iter().any(|n| n == "system.cnf") || rom_id.is_some_and(|id| id.starts_with("SL") || id.starts_with("SC")) {
+        return "ps2".into();
+    }
+    if matches!(ext, "gba" | "nds" | "sfc" | "smc" | "nes") {
+        return ext.to_owned();
+    }
+    String::new()
+}
+
+fn significant_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw.len() < 2 {
+            continue;
         }
-        // 3. Header Game ID / N64 ID match
-        if score < 140 && (!spec.check_ids.is_empty() || !spec.check_n64_id.is_empty()) {
-            if let Some(id) = probe_rom_or_disc_id(&p) {
+        if matches!(
+            raw,
+            "the" | "of" | "and" | "for" | "in" | "to" | "on" | "by" | "with"
+                | "usa" | "eur" | "jpn" | "europe" | "japan" | "rev" | "ver" | "version"
+                | "recomp" | "recompiled" | "decomp" | "decompiled" | "port" | "pc" | "native"
+                | "edition" | "launcher" | "hd" | "remastered" | "your" | "own" | "copy"
+                | "iso" | "xiso" | "xci" | "nsp" | "nup" | "z64" | "v64" | "n64" | "rom" | "disc"
+        ) {
+            continue;
+        }
+        // Ignore pure hex title IDs like 0400486024dec000 or v131072
+        if raw.len() >= 8 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if raw.starts_with('v') && raw.len() >= 3 && raw[1..].bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if !out.iter().any(|w| w == raw) {
+            out.push(raw.to_owned());
+        }
+    }
+    out
+}
+
+fn platform_compatible(copy_hint: &str, app_origin: &str) -> bool {
+    if copy_hint.is_empty() || app_origin.trim().is_empty() {
+        return true;
+    }
+    let orig = app_origin.trim().to_ascii_lowercase();
+    match copy_hint {
+        "switch2" => orig.contains("switch2") || orig.contains("switch"),
+        "switch" => orig.contains("switch"),
+        "ps2" => orig.contains("ps2") || orig.contains("playstation 2") || orig.contains("ps1") || orig.contains("psx"),
+        "psp" => orig.contains("psp"),
+        "xbox" => orig.contains("xbox") || orig.contains("360"),
+        "n64" => orig.contains("n64") || orig.contains("nintendo 64"),
+        "gc" => orig.contains("gamecube") || orig.contains("wii") || orig == "gc",
+        other => orig.contains(other),
+    }
+}
+
+/// Reverse-match ALL catalog entries against the player's local game copies detected on USB/PS5 storage!
+/// Ranked: exact header/NUP/ISO9660/XDVDFS matches first, then PS5-Ready titles before PC-build titles.
+pub fn match_catalog_to_local_copies(
+    catalog: &[CatalogApp],
+    index: &LocalStorageIndex,
+) -> Vec<DetectedCatalogMatch> {
+    if index.copies.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    for (app_idx, app) in catalog.iter().enumerate() {
+        let mut best: Option<(i32, &LocalGameCopy, String)> = None;
+        let checks = extract_catalog_checks(app);
+        let app_title_src = if !app.game.trim().is_empty() {
+            app.game.as_str()
+        } else {
+            app.display_name()
+        };
+        let app_words = significant_words(app_title_src);
+
+        for copy in &index.copies {
+            let mut score = 0i32;
+            let mut reason = String::new();
+
+            // 1. Exact Switch/Switch 2 NUP build ID check
+            if !checks.nup_build_id.is_empty() {
+                if let Some(bid) = &copy.nup_build_id {
+                    if bid.to_ascii_lowercase().starts_with(&checks.nup_build_id.to_ascii_lowercase()) {
+                        score = 220;
+                        reason = format!("NUP BUILD ID ({})", &checks.nup_build_id[..8.min(checks.nup_build_id.len())]);
+                    }
+                }
+            }
+
+            // 2. Exact ISO9660 root entry check (e.g. SLUS_215.90)
+            if score < 200 && !checks.iso9660.is_empty() && !copy.iso9660_roots.is_empty() {
+                let want = checks.iso9660.trim().trim_start_matches(['/', '\\']).to_ascii_lowercase();
+                if copy.iso9660_roots.iter().any(|r| r == &want) {
+                    score = 210;
+                    reason = format!("ISO9660 OK ({})", checks.iso9660);
+                }
+            }
+
+            // 3. Exact XDVDFS root entry check
+            if score < 200 && !checks.xdvdfs.is_empty() && !copy.xdvdfs_roots.is_empty() {
+                let want = checks.xdvdfs.trim().trim_start_matches(['/', '\\']).to_ascii_lowercase();
+                if copy.xdvdfs_roots.iter().any(|r| r == &want) {
+                    let is_generic = matches!(want.as_str(), "default.xex" | "default.xbe");
+                    if !is_generic {
+                        score = 205;
+                        reason = format!("Xbox ISO OK ({})", checks.xdvdfs);
+                    } else if title_overlap_ratio(&app_words, &copy.name) >= 0.5 {
+                        score = 190;
+                        reason = format!("Xbox ISO + Title ({})", checks.xdvdfs);
+                    }
+                }
+            }
+
+            // 4. Exact header Game ID / N64 ID match
+            if score < 200 && (!checks.ids.is_empty() || !checks.n64_id.is_empty()) {
+                if let Some(id) = &copy.rom_id {
+                    let id_up = id.to_ascii_uppercase();
+                    let n64_hit = !checks.n64_id.is_empty()
+                        && id_up.is_ascii()
+                        && id_up.len() >= 3
+                        && id_up[1..3].eq_ignore_ascii_case(&checks.n64_id);
+                    let id_hit = checks
+                        .ids
+                        .iter()
+                        .any(|w| id_up.starts_with(&w.to_ascii_uppercase()));
+                    if n64_hit || id_hit {
+                        score = 200;
+                        reason = format!("ID MATCH ({id_up})");
+                    }
+                }
+            }
+
+            // 5. Extracted folder + title match (e.g. E:\xbox360\halo 2, halo ce)
+            if score < 150 && copy.is_dir && platform_compatible(&copy.platform_hint, &app.origin) {
+                let overlap = title_overlap_score(&app_words, &copy.name);
+                let chk_low = checks.file.trim().to_ascii_lowercase();
+                let has_check_file = !chk_low.is_empty()
+                    && (copy.dir_entries.iter().any(|e| e == &chk_low)
+                        || copy.path.join(&checks.file).exists());
+                if has_check_file && overlap >= 1 {
+                    score = 175;
+                    reason = format!("Folder OK ({})", checks.file);
+                } else if overlap >= 2 || (app_words.len() == 1 && overlap == 1 && app_words[0].len() >= 4) {
+                    let full_match = overlap == app_words.len();
+                    if full_match || (overlap >= 2 && overlap * 2 >= app_words.len()) {
+                        score = 145 + (overlap as i32 * 5);
+                        reason = format!("Folder Match ({})", if copy.platform_hint.is_empty() { "DIR" } else { &copy.platform_hint });
+                    }
+                }
+            }
+
+            // 6. Platform-aware file title match (e.g. Pokemon Legends Arceus.xci -> Arceuszada, Ocarina of Time.nup -> ocarina-recomp)
+            if score < 140 && !copy.is_dir && platform_compatible(&copy.platform_hint, &app.origin) {
+                let copy_words = significant_words(&copy.name);
+                let overlap = count_word_overlap(&app_words, &copy_words);
+                let enough = !app_words.is_empty()
+                    && ((overlap == app_words.len() && (app_words.len() >= 2 || app_words[0].len() >= 5))
+                        || (overlap >= 2 && overlap * 3 >= app_words.len() * 2));
+                if enough {
+                    // Bonus if Switch 2 .nup matches explicit switch2 origin
+                    let exact_plat_bonus = if !copy.platform_hint.is_empty()
+                        && app.origin.eq_ignore_ascii_case(&copy.platform_hint)
+                    {
+                        20
+                    } else {
+                        0
+                    };
+                    score = 120 + exact_plat_bonus + (overlap as i32 * 6);
+                    reason = format!(
+                        "{} Match (.{})",
+                        if copy.platform_hint.is_empty() { "File" } else { &copy.platform_hint.to_ascii_uppercase() },
+                        copy.ext
+                    );
+                }
+            }
+
+            if score >= 120 {
+                let better = best.as_ref().is_none_or(|(bs, _, _)| score > *bs);
+                if better {
+                    best = Some((score, copy, reason));
+                }
+            }
+        }
+
+        if let Some((score, copy, reason)) = best {
+            let ps5_ready = app.ps5_compat() == Ps5Compat::Ps5Ready;
+            let matched_keys = if copy.platform_hint == "switch" || app.origin.to_ascii_lowercase().contains("switch") {
+                index.prod_keys.clone()
+            } else {
+                None
+            };
+            matches.push(DetectedCatalogMatch {
+                app_idx,
+                matched_copy: copy.path.clone(),
+                matched_copy_name: copy.name.clone(),
+                matched_keys,
+                score,
+                reason,
+                ps5_ready,
+            });
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        b.ps5_ready
+            .cmp(&a.ps5_ready)
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| catalog[b.app_idx].downloads.cmp(&catalog[a.app_idx].downloads))
+    });
+    matches
+}
+
+#[derive(Default)]
+struct CatalogCheckHints {
+    file: String,
+    iso9660: String,
+    xdvdfs: String,
+    nup_build_id: String,
+    n64_id: String,
+    ids: Vec<String>,
+}
+
+fn extract_catalog_checks(app: &CatalogApp) -> CatalogCheckHints {
+    let mut out = CatalogCheckHints::default();
+    let Some(launcher) = &app.launcher else {
+        return out;
+    };
+    let mut merge_check = |chk: &Value| {
+        if out.file.is_empty() {
+            if let Some(s) = chk.get("file").and_then(Value::as_str) {
+                out.file = s.to_owned();
+            }
+        }
+        if out.iso9660.is_empty() {
+            if let Some(s) = chk.get("iso9660").and_then(Value::as_str) {
+                out.iso9660 = s.to_owned();
+            }
+        }
+        if out.xdvdfs.is_empty() {
+            if let Some(s) = chk.get("xdvdfs").and_then(Value::as_str) {
+                out.xdvdfs = s.to_owned();
+            }
+        }
+        if out.nup_build_id.is_empty() {
+            if let Some(s) = chk.get("nup_build_id").and_then(Value::as_str) {
+                out.nup_build_id = s.to_owned();
+            }
+        }
+        if out.n64_id.is_empty() {
+            if let Some(s) = chk.get("n64_id").and_then(Value::as_str) {
+                out.n64_id = s.to_owned();
+            }
+        }
+        if let Some(arr) = chk.get("ids").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    if !s.is_empty() && !out.ids.iter().any(|e| e.eq_ignore_ascii_case(s)) {
+                        out.ids.push(s.to_owned());
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some(chk) = launcher.get("game").and_then(|g| g.get("check")) {
+        merge_check(chk);
+    }
+    if let Some(arr) = launcher.get("inputs").and_then(Value::as_array) {
+        for inp in arr {
+            if let Some(chk) = inp.get("check") {
+                merge_check(chk);
+            }
+        }
+    }
+    out
+}
+
+fn count_word_overlap(a: &[String], b: &[String]) -> usize {
+    a.iter()
+        .filter(|wa| {
+            b.iter().any(|wb| {
+                wa == &wb
+                    || (wa.len() >= 4 && wb.len() >= 4 && (wb.starts_with(wa.as_str()) || wa.starts_with(wb.as_str())))
+            })
+        })
+        .count()
+}
+
+fn title_overlap_score(app_words: &[String], filename: &str) -> usize {
+    let fname_words = significant_words(filename);
+    count_word_overlap(app_words, &fname_words)
+}
+
+fn title_overlap_ratio(app_words: &[String], filename: &str) -> f64 {
+    if app_words.is_empty() {
+        return 0.0;
+    }
+    title_overlap_score(app_words, filename) as f64 / app_words.len() as f64
+}
+
+// ---- Per-slot Auto-Scan used by Setup Wizard -------------------------------
+
+#[derive(Debug, Clone)]
+pub struct AutoMatchCandidate {
+    pub path: PathBuf,
+    pub score: i32,
+    pub reason: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MatchSpec {
+    pub game_name: String,
+    pub extensions: Vec<String>,
+    pub accepts_folder: bool,
+    pub is_key_slot: bool,
+    pub check_file: String,
+    pub check_iso9660: String,
+    pub check_xdvdfs: String,
+    pub check_nup_build_id: String,
+    pub check_ids: Vec<String>,
+    pub check_n64_id: String,
+}
+
+/// Automatically scan PS5 USB (`E:\`), external NVMe (`D:\`), and internal storage (`F:\`, uploads)
+/// for ROMs/ISOs/NUPs/keys/folders matching `spec`. Ranked best match first!
+pub fn auto_scan_storage(spec: &MatchSpec) -> Vec<AutoMatchCandidate> {
+    let index = scan_local_storage(&[]);
+    let mut found = Vec::new();
+
+    if spec.is_key_slot {
+        if let Some(pk) = &index.prod_keys {
+            found.push(AutoMatchCandidate {
+                path: pk.clone(),
+                score: 200,
+                reason: "Auto-detected prod.keys".into(),
+                size: fs::metadata(pk).map(|m| m.len()).unwrap_or(0),
+            });
+        }
+        if let Some(tk) = &index.title_keys {
+            found.push(AutoMatchCandidate {
+                path: tk.clone(),
+                score: 180,
+                reason: "Auto-detected title.keys".into(),
+                size: fs::metadata(tk).map(|m| m.len()).unwrap_or(0),
+            });
+        }
+        return found;
+    }
+
+    let game_words = significant_words(&spec.game_name);
+
+    for copy in &index.copies {
+        if copy.is_dir && !spec.accepts_folder {
+            continue;
+        }
+        if !copy.is_dir && !spec.extensions.is_empty() {
+            if !spec.extensions.iter().any(|e| e.eq_ignore_ascii_case(&copy.ext)) {
+                continue;
+            }
+        }
+
+        let mut score = 10i32;
+        let mut reason = if copy.is_dir { "Folder".into() } else { format!(".{}", copy.ext) };
+
+        if !spec.check_nup_build_id.is_empty() {
+            if let Some(bid) = &copy.nup_build_id {
+                if bid.to_ascii_lowercase().starts_with(&spec.check_nup_build_id.to_ascii_lowercase()) {
+                    score = 220;
+                    reason = format!("NUP BUILD ID ({})", &spec.check_nup_build_id[..8.min(spec.check_nup_build_id.len())]);
+                }
+            }
+        }
+        if score < 150 && !spec.check_iso9660.is_empty() && !copy.iso9660_roots.is_empty() {
+            let want = spec.check_iso9660.trim().trim_start_matches(['/', '\\']).to_ascii_lowercase();
+            if copy.iso9660_roots.iter().any(|r| r == &want) {
+                score = 180;
+                reason = format!("ISO9660 OK ({})", spec.check_iso9660);
+            }
+        }
+        if score < 150 && !spec.check_xdvdfs.is_empty() && !copy.xdvdfs_roots.is_empty() {
+            let want = spec.check_xdvdfs.trim().trim_start_matches(['/', '\\']).to_ascii_lowercase();
+            if copy.xdvdfs_roots.iter().any(|r| r == &want) {
+                score = 180;
+                reason = format!("Xbox ISO OK ({})", spec.check_xdvdfs);
+            }
+        }
+        if score < 150 && (!spec.check_ids.is_empty() || !spec.check_n64_id.is_empty()) {
+            if let Some(id) = &copy.rom_id {
                 let id_up = id.to_ascii_uppercase();
                 let n64_hit = !spec.check_n64_id.is_empty()
+                    && id_up.is_ascii()
                     && id_up.len() >= 3
                     && id_up[1..3].eq_ignore_ascii_case(&spec.check_n64_id);
                 let id_hit = spec
@@ -542,31 +1186,37 @@ fn scan_dir_for_matches(
                     .iter()
                     .any(|want| id_up.starts_with(&want.to_ascii_uppercase()));
                 if n64_hit || id_hit {
-                    score = 145;
+                    score = 175;
                     reason = format!("ID MATCH ({id_up})");
                 }
             }
         }
-        // 4. Filename keyword similarity boost
-        let fname_low = fname.to_ascii_lowercase();
-        let word_hits = game_words.iter().filter(|w| fname_low.contains(w.as_str())).count();
-        if word_hits > 0 {
-            score += (word_hits as i32) * 18;
-            if score < 100 {
-                reason = format!("Name match (.{ext})");
+        if score < 150 && copy.is_dir && !spec.check_file.is_empty() && copy.path.join(&spec.check_file).exists() {
+            score = 160;
+            reason = format!("Folder contains {}", spec.check_file);
+        }
+
+        let hits = title_overlap_score(&game_words, &copy.name);
+        if hits > 0 {
+            score += (hits as i32) * 20;
+            if score < 120 {
+                reason = format!("Name match ({})", if copy.is_dir { "DIR" } else { &copy.ext });
             }
         }
 
-        // Only include files that either matched a header/check, matched the game name, or matched an explicit extension
         if score >= 25 || !spec.extensions.is_empty() {
-            out.push(AutoMatchCandidate {
-                path: p,
+            found.push(AutoMatchCandidate {
+                path: copy.path.clone(),
                 score,
                 reason,
-                size: meta.len(),
+                size: copy.size,
             });
         }
     }
+
+    found.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+    found.truncate(24);
+    found
 }
 
 #[cfg(test)]
@@ -574,7 +1224,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn probe_n64_z64_and_v64_header() {
+    fn probe_n64_z64_header() {
         let dir = std::env::temp_dir().join(format!("rl_disc_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let z64 = dir.join("mm.z64");
@@ -584,5 +1234,90 @@ mod tests {
         fs::write(&z64, &buf).unwrap();
         assert_eq!(probe_rom_or_disc_id(&z64).as_deref(), Some("NZSE"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reverse_matcher_matches_switch_xci_and_nup_and_xbox_folders() {
+        let mut arceus = CatalogApp::default();
+        arceus.id = "arceuszada".into();
+        arceus.name = "Arceuszada".into();
+        arceus.game = "Pokemon Legends: Arceus".into();
+        arceus.origin = "switch".into();
+
+        let mut oot_sw2 = CatalogApp::default();
+        oot_sw2.id = "ocarina-recomp".into();
+        oot_sw2.name = "ocarina-recomp".into();
+        oot_sw2.game = "The Legend of Zelda: Ocarina of Time".into();
+        oot_sw2.origin = "switch2".into();
+
+        let mut oot_n64 = CatalogApp::default();
+        oot_n64.id = "shipwright".into();
+        oot_n64.name = "Ship of Harkinian".into();
+        oot_n64.game = "The Legend of Zelda: Ocarina of Time".into();
+        oot_n64.origin = "n64".into();
+
+        let mut halo2 = CatalogApp::default();
+        halo2.id = "halo2-recomp".into();
+        halo2.name = "Halo 2 Recomp".into();
+        halo2.game = "Halo 2".into();
+        halo2.origin = "xbox".into();
+
+        let catalog = vec![arceus, oot_sw2, oot_n64, halo2];
+        let index = LocalStorageIndex {
+            copies: vec![
+                LocalGameCopy {
+                    path: PathBuf::from(r"D:\recompgames\Pokemon Legends Arceus.xci"),
+                    name: "Pokemon Legends Arceus.xci".into(),
+                    is_dir: false,
+                    size: 8_000_000_000,
+                    ext: "xci".into(),
+                    platform_hint: "switch".into(),
+                    rom_id: None,
+                    nup_build_id: None,
+                    iso9660_roots: Vec::new(),
+                    xdvdfs_roots: Vec::new(),
+                    dir_entries: Vec::new(),
+                },
+                LocalGameCopy {
+                    path: PathBuf::from(r"D:\recompgames\The Legend of Zelda Ocarina of Time [0400486024DEC000][v131072].nup"),
+                    name: "The Legend of Zelda Ocarina of Time [0400486024DEC000][v131072].nup".into(),
+                    is_dir: false,
+                    size: 25_000_000_000,
+                    ext: "nup".into(),
+                    platform_hint: "switch2".into(),
+                    rom_id: None,
+                    nup_build_id: Some("e0f3ccfaf50065ae4ea01eb5aeb13b1a".into()),
+                    iso9660_roots: Vec::new(),
+                    xdvdfs_roots: Vec::new(),
+                    dir_entries: Vec::new(),
+                },
+                LocalGameCopy {
+                    path: PathBuf::from(r"E:\xbox360\halo 2"),
+                    name: "halo 2".into(),
+                    is_dir: true,
+                    size: 0,
+                    ext: String::new(),
+                    platform_hint: "xbox".into(),
+                    rom_id: None,
+                    nup_build_id: None,
+                    iso9660_roots: Vec::new(),
+                    xdvdfs_roots: Vec::new(),
+                    dir_entries: vec!["default.xbe".into()],
+                },
+            ],
+            prod_keys: Some(PathBuf::from(r"E:\ProdKeys.-v22.5.0\prod.keys")),
+            title_keys: None,
+        };
+
+        let found = match_catalog_to_local_copies(&catalog, &index);
+        let ids: Vec<&str> = found.iter().map(|m| catalog[m.app_idx].id.as_str()).collect();
+        assert!(ids.contains(&"arceuszada"), "expected arceuszada in {ids:?}");
+        assert!(ids.contains(&"ocarina-recomp"), "expected ocarina-recomp in {ids:?}");
+        assert!(ids.contains(&"halo2-recomp"), "expected halo2-recomp in {ids:?}");
+        // N64 Ocarina of Time must NOT falsely match a Switch 2 .nup!
+        assert!(!ids.contains(&"shipwright"), "N64 shipwright must not match Switch 2 .nup: {ids:?}");
+        // Switch match must auto-attach prod.keys!
+        let arc_match = found.iter().find(|m| catalog[m.app_idx].id == "arceuszada").unwrap();
+        assert!(arc_match.matched_keys.is_some());
     }
 }

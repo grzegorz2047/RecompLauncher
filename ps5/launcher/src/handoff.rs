@@ -264,24 +264,42 @@ fn is_gamepad_import(dll_lower: &str) -> bool {
     dll_lower.starts_with("xinput")
         || matches!(
             dll_lower,
-            "sdl2.dll" | "sdl3.dll" | "unityplayer.dll" | "gameinput.dll"
+            "sdl2.dll" | "sdl3.dll" | "unityplayer.dll" | "gameinput.dll" | "dinput8.dll"
         )
 }
 
-/// Inspect a PE executable's bitness, graphics API imports, and gamepad imports (standard + delay-load).
+/// Inspect a PE executable's bitness, graphics API imports, gamepad imports, and sibling/folder DLLs.
 pub fn inspect_pe(pe_path: &Path) -> PeInfo {
     let Some((is_64bit, mut imports)) = read_pe_imports(pe_path) else {
         return PeInfo::default();
     };
-    // Also check sibling DLLs (many recomps load SDL2/SDL3/vulkan-1/d3d12 via sibling plugins or wrappers).
+    // Also scan the executable's folder (and immediate parent if under `bin/`) for runtime DLLs
+    // so dynamically loaded backends (SDL2/SDL3, Vulkan, D3D11/12, OpenGL/GLFW/GLEW, Unity) are detected!
+    let mut scan_dirs = Vec::new();
     if let Some(dir) = pe_path.parent() {
+        scan_dirs.push(dir.to_path_buf());
+        if dir
+            .file_name()
+            .is_some_and(|n| matches!(n.to_string_lossy().to_ascii_lowercase().as_str(), "bin" | "x64" | "win64" | "game"))
+        {
+            if let Some(parent) = dir.parent() {
+                scan_dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in scan_dirs {
         if let Ok(rd) = fs::read_dir(dir) {
-            for entry in rd.flatten() {
+            for entry in rd.flatten().take(128) {
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
                 if matches!(
                     name.as_str(),
-                    "sdl2.dll" | "sdl3.dll" | "vulkan-1.dll" | "d3d12.dll" | "d3d11.dll" | "opengl32.dll"
-                ) {
+                    "sdl2.dll" | "sdl3.dll" | "unityplayer.dll" | "gameinput.dll" | "dinput8.dll"
+                        | "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll"
+                        | "vulkan-1.dll" | "d3d12.dll" | "d3d12core.dll" | "d3d11.dll"
+                        | "dxgi.dll" | "d3dcompiler_47.dll" | "d3d9.dll"
+                        | "opengl32.dll" | "glew32.dll" | "glfw3.dll" | "libglesv2.dll" | "libegl.dll"
+                ) && !imports.contains(&name)
+                {
                     imports.push(name);
                 }
             }
@@ -290,10 +308,10 @@ pub fn inspect_pe(pe_path: &Path) -> PeInfo {
 
     let has = |needle: &str| imports.iter().any(|d| d == needle);
     let uses_vulkan = has("vulkan-1.dll");
-    let uses_d3d12 = has("d3d12.dll");
-    let uses_d3d11 = has("d3d11.dll") || has("dxgi.dll") || has("d3d10.dll");
+    let uses_d3d12 = has("d3d12.dll") || has("d3d12core.dll");
+    let uses_d3d11 = has("d3d11.dll") || has("dxgi.dll") || has("d3d10.dll") || has("d3dcompiler_47.dll");
     let uses_d3d9 = has("d3d9.dll") || has("d3d8.dll") || has("ddraw.dll");
-    let uses_opengl = has("opengl32.dll");
+    let uses_opengl = has("opengl32.dll") || has("glew32.dll") || has("glfw3.dll") || has("libglesv2.dll") || has("libegl.dll");
     let has_gamepad_api = imports.iter().any(|d| is_gamepad_import(d));
 
     PeInfo {

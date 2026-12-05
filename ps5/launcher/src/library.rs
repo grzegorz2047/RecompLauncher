@@ -87,6 +87,7 @@ impl InstalledGame {
         if !self.needs.trim().is_empty() {
             return vec![SetupInput {
                 id: "game".into(),
+                role: "game".into(),
                 label: self.needs.trim().to_owned(),
                 help: "Optional: copy an original ROM / ISO / game file into the install folder.".into(),
                 optional: true,
@@ -177,13 +178,18 @@ impl InstalledGame {
 
     /// Build a storage auto-scan matching specification for a `SetupInput`.
     pub fn match_spec_for(&self, input: &SetupInput) -> crate::disc::MatchSpec {
+        let is_key_slot = input.role.eq_ignore_ascii_case("key")
+            || input.id.to_ascii_lowercase().contains("key")
+            || input.extensions.iter().any(|e| e.eq_ignore_ascii_case("keys"));
         crate::disc::MatchSpec {
             game_name: self.name.clone(),
             extensions: input.extensions.clone(),
             accepts_folder: input.accepts_folder,
+            is_key_slot,
             check_file: input.check.file.clone(),
             check_iso9660: input.check.iso9660.clone(),
             check_xdvdfs: input.check.xdvdfs.clone(),
+            check_nup_build_id: input.check.nup_build_id.clone(),
             check_ids: input.check.ids.clone(),
             check_n64_id: input.check.n64_id.clone(),
         }
@@ -364,6 +370,7 @@ pub enum InputState {
 #[derive(Debug, Clone)]
 pub struct SetupInput {
     pub id: String,
+    pub role: String,
     pub label: String,
     pub help: String,
     pub optional: bool,
@@ -445,6 +452,8 @@ pub struct ManifestCheck {
     #[serde(default)]
     pub xdvdfs: String,
     #[serde(default)]
+    pub nup_build_id: String,
+    #[serde(default)]
     pub n64_id: String,
     #[serde(default)]
     pub ids: Vec<String>,
@@ -474,6 +483,8 @@ pub struct ManifestGame {
 pub struct ManifestInput {
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub role: String,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -532,6 +543,7 @@ impl RecompManifest {
                 .collect();
             out.push(SetupInput {
                 id: inp.id.clone(),
+                role: if inp.role.is_empty() { "game".into() } else { inp.role.clone() },
                 label: if inp.label.is_empty() { inp.id.clone() } else { inp.label.clone() },
                 help: inp.help.clone(),
                 optional: inp.optional,
@@ -565,6 +577,7 @@ impl RecompManifest {
                 }
                 out.push(SetupInput {
                     id: "game".into(),
+                    role: "game".into(),
                     label: if g.label.is_empty() { "Original Game File / ROM".into() } else { g.label.clone() },
                     help: String::new(),
                     optional: false,
@@ -975,7 +988,11 @@ pub fn place_setup_input(
             fs::create_dir_all(parent).map_err(|e| format!("Cannot create folder: {e}"))?;
         }
         if normalize_key(&source.to_string_lossy()) != normalize_key(&target.to_string_lossy()) {
-            fs::copy(source, &target).map_err(|e| format!("Copy file failed: {e}"))?;
+            // Try instant hard link first (zero extra space on same drive), fall back to copy across drives.
+            let _ = fs::remove_file(&target);
+            if fs::hard_link(source, &target).is_err() {
+                fs::copy(source, &target).map_err(|e| format!("Copy file failed: {e}"))?;
+            }
         }
     }
 
@@ -987,6 +1004,73 @@ pub fn place_setup_input(
         crc_verified,
         unpacked_bytes: None,
     })
+}
+
+/// Automatically link a detected local game copy (and optional `prod.keys` / `title.keys`) into an
+/// installed game's matching `SetupInput` slots so the user never has to browse drives manually.
+pub fn auto_link_game_inputs(
+    game: &mut InstalledGame,
+    preferred_copy: Option<&Path>,
+    preferred_keys: Option<&Path>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let inputs = game.setup_inputs();
+    let has_manifest = game.manifest.is_some();
+
+    for inp in inputs {
+        if matches!(game.input_status(&inp), InputState::Ready(_)) {
+            continue;
+        }
+        let is_key_slot = inp.role.eq_ignore_ascii_case("key")
+            || inp.id.to_ascii_lowercase().contains("key")
+            || inp.extensions.iter().any(|e| e.eq_ignore_ascii_case("keys"));
+
+        if is_key_slot {
+            if let Some(kp) = preferred_keys.filter(|p| p.exists()) {
+                if place_setup_input(game, &inp, kp).is_ok() {
+                    notes.push(format!(
+                        "Keys: {}",
+                        kp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                    ));
+                }
+            }
+            continue;
+        }
+
+        if let Some(cp) = preferred_copy.filter(|p| p.exists()) {
+            // If there is no manifest (only generic catalog `needs`) and the copy is very large (>512 MiB),
+            // reference it in `input_paths` without blindly duplicating gigabytes into an unknown location.
+            let huge_no_manifest = !has_manifest
+                && cp.is_file()
+                && fs::metadata(cp).map(|m| m.len() > 512 * 1024 * 1024).unwrap_or(false);
+            if huge_no_manifest {
+                game.input_paths
+                    .insert(inp.id.clone(), cp.to_string_lossy().into_owned());
+                notes.push(format!(
+                    "Linked {}",
+                    cp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                ));
+            } else if let Ok(outcome) = place_setup_input(game, &inp, cp) {
+                if let Some(bytes) = outcome.unpacked_bytes {
+                    notes.push(format!(
+                        "Unpacked ({})",
+                        crate::config::format_bytes_human(bytes)
+                    ));
+                } else {
+                    notes.push(format!(
+                        "Linked {}",
+                        cp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                    ));
+                }
+            }
+        }
+    }
+
+    if !notes.is_empty() {
+        game.discovered_local = false;
+        let _ = upsert_installed_game(game.clone());
+    }
+    notes
 }
 
 pub fn file_crc32(path: &Path) -> io::Result<String> {
