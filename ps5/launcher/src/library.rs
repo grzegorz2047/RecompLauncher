@@ -77,13 +77,15 @@ impl InstalledGame {
                 return list;
             }
         }
-        // Fallback single input slot when catalog `needs` indicates a ROM/ISO/disc is required.
+        // Catalog `needs` is free-text metadata (often present even on standalone games like Luanti
+        // or recomps with built-in ROM pickers): expose it as an OPTIONAL helper slot so it never
+        // blocks launching standalone executables directly.
         if !self.needs.trim().is_empty() {
             return vec![SetupInput {
                 id: "game".into(),
                 label: self.needs.trim().to_owned(),
-                help: "Place the required original ROM / ISO / game file into the install folder.".into(),
-                optional: false,
+                help: "Optional: copy an original ROM / ISO / game file into the install folder.".into(),
+                optional: true,
                 into: ".".into(),
                 name: String::new(),
                 destination: String::new(),
@@ -93,6 +95,41 @@ impl InstalledGame {
             }];
         }
         Vec::new()
+    }
+
+    /// True when this recompilation ships a source compiler wrapper (e.g. `ps2x_build.exe`) that
+    /// requires spawning CMake/Clang/Ninja child processes (`CreateProcessW` is disabled on PS5),
+    /// and no prebuilt runner executable (`ps2EntryRunner.exe`) is present yet.
+    pub fn needs_pc_build(&self) -> bool {
+        let exe_low = self.executable_rel.to_ascii_lowercase();
+        let is_ps2x_builder = exe_low.ends_with("ps2x_build.exe")
+            || self
+                .manifest
+                .as_ref()
+                .and_then(|m| m.prepare.as_ref())
+                .is_some_and(|p| p.program.iter().any(|n| n.to_ascii_lowercase().contains("ps2x_build")));
+        if !is_ps2x_builder {
+            return false;
+        }
+        self.find_built_ps2_runner().is_none()
+    }
+
+    /// Locate a PC-compiled `ps2EntryRunner.exe` inside a `ps2x_build` project folder so PS5 can
+    /// launch it directly without invoking `ps2x_build.exe --play` (which spawns a child process).
+    pub fn find_built_ps2_runner(&self) -> Option<PathBuf> {
+        let dir = Path::new(&self.install_dir);
+        for rel in [
+            r"src\build\ps2xRuntime\ps2EntryRunner.exe",
+            r"build\ps2xRuntime\ps2EntryRunner.exe",
+            r"ps2xRuntime\ps2EntryRunner.exe",
+            "ps2EntryRunner.exe",
+        ] {
+            let p = dir.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
     }
 
     pub fn input_status(&self, input: &SetupInput) -> InputState {
@@ -140,6 +177,30 @@ impl InstalledGame {
     /// plus user overrides.
     pub fn resolve_launch_plan(&self) -> (PathBuf, PathBuf, Option<String>, Vec<(String, String)>) {
         let dir = PathBuf::from(&self.install_dir);
+
+        // If a PC-compiled ps2EntryRunner.exe exists, launch it directly (bypassing ps2x_build.exe
+        // which would try to spawn a child process via CreateProcessW -> c00000bb on PS5 Wine).
+        if let Some(runner) = self.find_built_ps2_runner() {
+            let work_dir = runner.parent().unwrap_or(&dir).to_path_buf();
+            let mut args_parts = Vec::new();
+            if let Some(start) = self.manifest.as_ref().and_then(|m| m.start.as_ref()) {
+                // Keep everything after `--` from `ps2x_build --play -- <elf_path>`
+                if let Some(pos) = start.args.iter().position(|a| a == "--") {
+                    for a in &start.args[pos + 1..] {
+                        let filled = expand_tokens(a, &dir, &self.input_paths);
+                        if !filled.contains("{input:") && !filled.contains("{game}") {
+                            args_parts.push(quote_arg(&filled));
+                        }
+                    }
+                }
+            }
+            if !self.custom_args.trim().is_empty() {
+                args_parts.push(self.custom_args.trim().to_owned());
+            }
+            let args = if args_parts.is_empty() { None } else { Some(args_parts.join(" ")) };
+            return (runner, work_dir, args, Vec::new());
+        }
+
         let mut exe = self.exe_path();
         let mut work_dir = exe.parent().unwrap_or(&dir).to_path_buf();
         let mut args_parts: Vec<String> = Vec::new();
@@ -952,6 +1013,9 @@ fn expand_tokens(raw: &str, install_dir: &Path, inputs: &BTreeMap<String, String
     }
     for (k, v) in inputs {
         out = out.replace(&format!("{{input:{k}}}"), v);
+    }
+    if out.contains(":\\") || out.contains(":/") {
+        out = out.replace('/', "\\");
     }
     out
 }

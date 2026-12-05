@@ -699,7 +699,12 @@ mod win_ui {
             } else if btn & DOWN != 0 {
                 self.lib_idx = (self.lib_idx + 1) % self.games.len();
             } else if btn & CROSS != 0 {
-                if self.games[self.lib_idx].needs_setup() {
+                if self.games[self.lib_idx].needs_pc_build() {
+                    self.status_msg = match self.lang() {
+                        Lang::Pl => "Ta gra wymaga kompilacji z kodu na PC (ps2x_build uzywa CMake/Clang). Zbuduj na PC i skopiuj wynikowy folder z ps2EntryRunner.exe do D:\\recomps.".into(),
+                        _ => "This recomp compiles C++ on PC (ps2x_build needs CreateProcess, unavailable on PS5). Build once on PC and copy the built folder (ps2EntryRunner.exe) to D:\\recomps.".into(),
+                    };
+                } else if self.games[self.lib_idx].needs_setup() {
                     self.detail_game_idx = self.lib_idx;
                     self.detail_row = 1; // focus first needed input
                     self.screen = Screen::GameDetails;
@@ -1774,7 +1779,9 @@ mod win_ui {
         iy += 48;
 
         let mut bx = right_x + 28;
-        if g.needs_setup() {
+        if g.needs_pc_build() {
+            bx += draw_badge(dc, fonts.small, "BUILD ON PC", bx, iy, rgb(88, 36, 42), warn);
+        } else if g.needs_setup() {
             bx += draw_badge(dc, fonts.small, tr(lang, "Needs Game Files"), bx, iy, rgb(70, 48, 22), warn);
         } else {
             bx += draw_badge(dc, fonts.small, tr(lang, "Setup Ready"), bx, iy, rgb(22, 66, 52), mint);

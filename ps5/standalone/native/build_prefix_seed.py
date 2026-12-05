@@ -59,8 +59,15 @@ def sanitize_symlinks(prefix: Path) -> None:
                     entry.mkdir(exist_ok=True)
 
 
+OVERLAY_EXTS = (".dll", ".drv", ".ocx", ".cpl", ".acm", ".ax", ".tlb", ".sys")
+
+
 def overlay_prospero_pe_modules(prefix: Path, release_zip: Path) -> None:
-    """Match prefix system32/syswow64 PE modules to prospero-win's bundled Wine 11.17 runtime."""
+    """Match prefix system32/syswow64 PE modules to prospero-win's bundled Wine 11.17 runtime.
+
+    Copies ALL Wine 11.17 PE modules (not only files pre-created by an older host wineboot,
+    e.g. Ubuntu 24.04's Wine 9.0 which omits cryptbase.dll needed by advapi32!SystemFunction036).
+    """
     sys32 = prefix / "drive_c/windows/system32"
     syswow64 = prefix / "drive_c/windows/syswow64"
     sys32.mkdir(parents=True, exist_ok=True)
@@ -81,7 +88,7 @@ def overlay_prospero_pe_modules(prefix: Path, release_zip: Path) -> None:
                     target = syswow64 / filename
                 else:
                     continue
-                if target.exists():
+                if target.exists() or filename.lower().endswith(OVERLAY_EXTS):
                     with archive.open(entry) as src, target.open("wb") as dst:
                         shutil.copyfileobj(src, dst)
 

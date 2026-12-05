@@ -10,7 +10,9 @@ import unittest
 import zipfile
 
 from standalone.image import write_app_zip
-from standalone.native.build_prefix_seed import CONSOLE_CPU, CPU_KEY, PC_CPU, rewrite_system_reg, sanitize_symlinks
+from standalone.native.build_prefix_seed import (
+    CONSOLE_CPU, CPU_KEY, PC_CPU, overlay_prospero_pe_modules, rewrite_system_reg, sanitize_symlinks,
+)
 from standalone.stage import (
     APP_SUBDIR, LIBRARY_EXE, LIBRARY_PROFILE, REPO_ROOT, RUNNER_EXECUTABLE, RUNTIME_DLLS, TITLE_ID,
     stage, vkd3d_cache_folder,
@@ -110,6 +112,22 @@ class StandaloneTests(unittest.TestCase):
         self.assertIn(b"[Software\\\\Microsoft\\\\Other]\n" + PC_CPU, rewritten)
         self.assertIn(b"[Software\\\\Trailing]\n@=\"keep\"", rewritten)
         sanitize_symlinks(self.root)
+
+    def test_overlay_prospero_pe_modules_adds_missing_wine11_dlls(self):
+        prefix = self.root / "prefix"
+        (prefix / "drive_c/windows/system32").mkdir(parents=True)
+        (prefix / "drive_c/windows/syswow64").mkdir(parents=True)
+        (prefix / "drive_c/windows/system32/advapi32.dll").write_bytes(b"old-wine9")
+        rel_zip = self.root / "prospero-win.zip"
+        with zipfile.ZipFile(rel_zip, "w") as zf:
+            zf.writestr("PPSA99995/win/wine/lib/wine/x86_64-windows/wowprospero.dll", b"wow")
+            zf.writestr("PPSA99995/win/wine/lib/wine/x86_64-windows/advapi32.dll", b"new-wine11")
+            zf.writestr("PPSA99995/win/wine/lib/wine/x86_64-windows/cryptbase.dll", b"cryptbase11")
+            zf.writestr("PPSA99995/win/wine/lib/wine/i386-windows/cryptbase.dll", b"cryptbase32")
+        overlay_prospero_pe_modules(prefix, rel_zip)
+        self.assertEqual((prefix / "drive_c/windows/system32/advapi32.dll").read_bytes(), b"new-wine11")
+        self.assertEqual((prefix / "drive_c/windows/system32/cryptbase.dll").read_bytes(), b"cryptbase11")
+        self.assertEqual((prefix / "drive_c/windows/syswow64/cryptbase.dll").read_bytes(), b"cryptbase32")
 
     def test_write_app_zip_preserves_top_level_title_id_and_exec_bits(self):
         app = self.root / "staged"
