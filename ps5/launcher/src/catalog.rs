@@ -41,13 +41,18 @@ pub fn is_ps5_runnable_prepare(candidates: &[String], label: &str) -> bool {
         return false;
     }
     let lbl = label.to_ascii_lowercase();
+    if lbl.contains("build ") && !lbl.contains("build assets") && !lbl.contains("build cache") {
+        return false;
+    }
     for marker in [
         "building ",
         "builds the",
         "recompiling",
         "compiling ",
+        "compile ",
         "compiler",
         "build tools",
+        "verify tools",
         "game code",
         "its code",
         "code is compiled",

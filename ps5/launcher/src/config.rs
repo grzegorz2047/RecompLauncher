@@ -514,6 +514,20 @@ pub fn read_latest_session_error_hint() -> Option<String> {
             let short: String = t.chars().take(120).collect();
             return Some(format!("Missing DLL: {short}"));
         }
+        if let Some((_, msg)) = t.split_once("STDOUT ") {
+            let m = msg.trim();
+            let ml = m.to_ascii_lowercase();
+            if !m.is_empty()
+                && (ml.contains("required")
+                    || ml.contains("error")
+                    || ml.contains("failed")
+                    || ml.contains("missing")
+                    || ml.contains("not found"))
+            {
+                let short: String = m.chars().take(120).collect();
+                return Some(short);
+            }
+        }
         if low.contains("cannot find") || low.contains("failed to open") || low.contains("rom not found") {
             let short: String = t.chars().take(120).collect();
             return Some(short);
