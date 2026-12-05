@@ -1,0 +1,915 @@
+From: RecompLauncher PS5 <recomplauncher@users.noreply.github.com>
+Subject: [PATCH] Adapt prospero-win runner for RecompLauncher (PPSA83603)
+
+Rebrand fixed profile ID (recomplauncher-library), storage paths
+(prefix/drive_c/RecompLauncher/recomp-launcher-ps5.exe), startup problem
+reporter (rl_problem.h), Touchpad quick menu, loading card, web input
+page, and host unit tests for PPSA83603.
+---
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 2d6833a..e97ca01 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -246,7 +246,7 @@ static char catalog_detail[PW_WINE_LIBRARY_MAX][64];
+ static size_t catalog_count;
+ static const char *library_root = PW_WINE64_ROOT_SANDBOX;
+ 
+-static void trinityxsx_write_startup(const char *line, size_t length)
++static void rl_write_startup(const char *line, size_t length)
+ {
+     int fd = open(PW_WINE64_ROOT_DATA "/startup.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+     if (fd < 0) return;
+@@ -254,34 +254,34 @@ static void trinityxsx_write_startup(const char *line, size_t length)
+     close(fd);
+ }
+ 
+-#include "trinityxsx_problem.h"
++#include "rl_problem.h"
+ 
+-/* A startup failure the user should hear about: a PS5 notification and TRINITYXSX-PROBLEM.txt in
++/* A startup failure the user should hear about: a PS5 notification and RECOMPLAUNCHER-PROBLEM.txt in
+  * the storage root (written only when /data is visible). The first one of a run is kept. */
+-static void trinityxsx_problem(const char *stage, int code)
++static void rl_problem(const char *stage, int code)
+ {
+-    (void)trinityxsx_problem_report(PW_WINE64_ROOT_DATA, stage, code);
++    (void)rl_problem_report(PW_WINE64_ROOT_DATA, stage, code);
+ }
+ 
+ /* The library leaves this flag when its window opens (library.rs LIBRARY_WINDOW_FLAG), so a quick
+  * close by the user is not mistaken for Wine failing to start. */
+-#define TRINITYXSX_WINDOW_FLAG PW_WINE64_ROOT_DATA "/library-window.flag"
++#define RL_WINDOW_FLAG PW_WINE64_ROOT_DATA "/library-window.flag"
+ 
+-static void trinityxsx_startup(const char *stage, int status, int detail)
++static void rl_startup(const char *stage, int status, int detail)
+ {
+     char line[128];
+     int length = snprintf(line, sizeof(line), "%s status=%d (0x%08x) detail=%d\n",
+                           stage, status, (unsigned)status, detail);
+     if (length <= 0 || (size_t)length >= sizeof(line)) return;
+-    trinityxsx_write_startup(line, (size_t)length);
++    rl_write_startup(line, (size_t)length);
+ }
+ 
+-static void trinityxsx_startup_text(const char *tag, const char *message)
++static void rl_startup_text(const char *tag, const char *message)
+ {
+     char line[1024];
+     int length = snprintf(line, sizeof(line), "%s %.980s\n", tag, message);
+     if (length <= 0 || (size_t)length >= sizeof(line)) return;
+-    trinityxsx_write_startup(line, (size_t)length);
++    rl_write_startup(line, (size_t)length);
+ }
+ 
+ /* The largest desktop shown: Wine's PS5 driver defaults to 800x600
+@@ -391,7 +391,7 @@ static uint64_t calibration_tsc(void *context) { (void)context; return __builtin
+ 
+ static char sink_line[1024];
+ static size_t sink_used;
+-static unsigned trinityxsx_sink_lines;
++static unsigned rl_sink_lines;
+ static pthread_mutex_t sink_lock = PTHREAD_MUTEX_INITIALIZER;
+ static volatile unsigned long sink_calls;
+ 
+@@ -403,9 +403,9 @@ static void wine_output_sink(const char *str, size_t len)
+         if (str[i] == '\n' || sink_used == sizeof(sink_line) - 1) {
+             sink_line[sink_used] = 0;
+             PS5LOG_LOG("WINE %s", sink_line);
+-            if (trinityxsx_sink_lines < 128) {
+-                trinityxsx_sink_lines++;
+-                trinityxsx_startup_text("WINE", sink_line);
++            if (rl_sink_lines < 128) {
++                rl_sink_lines++;
++                rl_startup_text("WINE", sink_line);
+             }
+             sink_used = 0;
+             if (str[i] == '\n') continue;
+@@ -767,7 +767,7 @@ static void *forward_fd(void *arg)
+             PS5LOG_LOG("%s %s", forward->tag, buffer);
+             if (startup_lines < 32) {
+                 startup_lines++;
+-                trinityxsx_startup_text(forward->tag, buffer);
++                rl_startup_text(forward->tag, buffer);
+             }
+             line += newline ? 1u : 0u;
+             memmove(buffer, buffer + line, used - line);
+@@ -815,7 +815,7 @@ static void leave_to_home(const char *reason)
+ 
+     display_quiesce(reason);
+     int exit_status = sceSystemServiceLoadExec("exit", NULL);
+-    trinityxsx_startup("return-to-home", exit_status, 0);
++    rl_startup("return-to-home", exit_status, 0);
+     app_id = sceSystemServiceGetAppIdOfRunningBigApp();
+     PS5LOG_LOG("PW_WINE64 leave close app_id=0x%x", (unsigned)app_id);
+     pw_diagnostics_close(reason);
+@@ -902,7 +902,7 @@ static const PwWineApp *find_catalog_app(const char *id)
+ static uint64_t process_started_ns = 0;
+ static int intentional_exit = 0;
+ 
+-static void trinityxsx_clear_active_launch(const char *root)
++static void rl_clear_active_launch(const char *root)
+ {
+     char path[256];
+     if (!root || !root[0]) return;
+@@ -912,7 +912,7 @@ static void trinityxsx_clear_active_launch(const char *root)
+     (void)unlink(path);
+ }
+ 
+-static void trinityxsx_record_pc_quick_exit(const char *root, const char *name, uint64_t elapsed_s)
++static void rl_record_pc_quick_exit(const char *root, const char *name, uint64_t elapsed_s)
+ {
+     char path[256], body[512];
+     if (!root || !root[0]) return;
+@@ -932,14 +932,14 @@ static void trinityxsx_record_pc_quick_exit(const char *root, const char *name,
+ }
+ 
+ /* Wine ends the process with exit() when its last program ends: check for a
+- * TrinityXSX PC/GOG game handoff first, or return to TrinityXSX library when a
++ * RecompLauncher PC/GOG game handoff first, or return to RecompLauncher library when a
+  * launched PC game exits cleanly. */
+ static void on_exit_report(void)
+ {
+-    trinityxsx_startup("wine-exit", 0, (int)sink_calls);
++    rl_startup("wine-exit", 0, (int)sink_calls);
+     PS5LOG_LOG("PW_WINE64 exit sink_calls=%lu", sink_calls);
+     if (library_root && launch.app && launch.app->id &&
+-        strcmp(launch.app->id, "trinityxsx-library") == 0) {
++        strcmp(launch.app->id, "recomplauncher-library") == 0) {
+         char flag_path[256];
+         snprintf(flag_path, sizeof(flag_path), "%s/pc_launch.flag", library_root);
+         int ffd = open(flag_path, O_RDONLY | O_NOFOLLOW);
+@@ -958,7 +958,7 @@ static void on_exit_report(void)
+                     const PwWineApp *pc_app = find_catalog_app(target_id);
+                     if (pc_app) {
+                         PS5LOG_LOG("PW_WINE64 pc_handoff target=%s", pc_app->id);
+-                        restart_title(pc_app, launch.cycle + 1u, "trinityxsx-pc-launch");
++                        restart_title(pc_app, launch.cycle + 1u, "recomplauncher-game-launch");
+                     } else {
+                         PS5LOG_LOG("PW_WINE64 pc_handoff missing target=%s", target_id);
+                     }
+@@ -971,27 +971,27 @@ static void on_exit_report(void)
+             restart_title(launch.app, launch.cycle + 1u, "restart-flag");
+         }
+     } else if (launch.app && launch.app->id &&
+-               strcmp(launch.app->id, "trinityxsx-library") != 0) {
++               strcmp(launch.app->id, "recomplauncher-library") != 0) {
+         if (library_root && !intentional_exit) {
+             uint64_t elapsed_s = process_started_ns ? (now_ns() - process_started_ns) / 1000000000ull : 0u;
+             if (elapsed_s < 10u) {
+                 const char *title = (launch.app->name && launch.app->name[0]) ? launch.app->name : launch.app->id;
+-                trinityxsx_record_pc_quick_exit(library_root, title, elapsed_s);
++                rl_record_pc_quick_exit(library_root, title, elapsed_s);
+             } else {
+-                trinityxsx_clear_active_launch(library_root);
++                rl_clear_active_launch(library_root);
+             }
+         }
+-        const PwWineApp *lib_app = find_catalog_app("trinityxsx-library");
++        const PwWineApp *lib_app = find_catalog_app("recomplauncher-library");
+         if (lib_app) {
+             restart_title(lib_app, launch.cycle + 1u, "pc-game-exit-to-library");
+         }
+     }
+-    if (!launch.app || (launch.app->id && strcmp(launch.app->id, "trinityxsx-library") == 0)) {
++    if (!launch.app || (launch.app->id && strcmp(launch.app->id, "recomplauncher-library") == 0)) {
+         uint64_t elapsed_s = process_started_ns ? (now_ns() - process_started_ns) / 1000000000ull : 0u;
+         struct stat window;
+         /* the library's window never opened, and it ended within seconds: Wine stopped while starting */
+-        if (elapsed_s < 15u && !intentional_exit && lstat(TRINITYXSX_WINDOW_FLAG, &window) != 0)
+-            trinityxsx_problem("wine-exit-early", (int)elapsed_s);
++        if (elapsed_s < 15u && !intentional_exit && lstat(RL_WINDOW_FLAG, &window) != 0)
++            rl_problem("wine-exit-early", (int)elapsed_s);
+     }
+     restart_title(NULL, launch.cycle + 1u, "wine-exit");
+     pw_diagnostics_close("wine64-exit");
+@@ -1003,7 +1003,7 @@ static void on_exit_report(void)
+ #define PATH_MAX 1024
+ #endif
+ 
+-static int trinityxsx_read_stamp(const char *path, char *buf, size_t cap, size_t *out_len)
++static int rl_read_stamp(const char *path, char *buf, size_t cap, size_t *out_len)
+ {
+     int fd = open(path, O_RDONLY | O_NOFOLLOW);
+     if (fd < 0) return -1;
+@@ -1023,7 +1023,7 @@ static int trinityxsx_read_stamp(const char *path, char *buf, size_t cap, size_t
+     return 0;
+ }
+ 
+-static int trinityxsx_copy_file_atomic(const char *src, const char *dst)
++static int rl_copy_file_atomic(const char *src, const char *dst)
+ {
+     int in_fd = open(src, O_RDONLY | O_NOFOLLOW);
+     if (in_fd < 0) return -1;
+@@ -1083,7 +1083,7 @@ static int trinityxsx_copy_file_atomic(const char *src, const char *dst)
+     return 0;
+ }
+ 
+-static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, int top_level)
++static int rl_copy_app_tree(const char *src_dir, const char *dst_dir, int top_level)
+ {
+     if (mkdir(dst_dir, 0777) != 0 && errno != EEXIST) return -1;
+     (void)chmod(dst_dir, 0777);
+@@ -1108,12 +1108,12 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
+             break;
+         }
+         if (S_ISDIR(st.st_mode)) {
+-            if (trinityxsx_copy_xcl_tree(from, to, 0) != 0) {
++            if (rl_copy_app_tree(from, to, 0) != 0) {
+                 rc = -1;
+                 break;
+             }
+         } else if (S_ISREG(st.st_mode)) {
+-            if (trinityxsx_copy_file_atomic(from, to) != 0) {
++            if (rl_copy_file_atomic(from, to) != 0) {
+                 int err = errno;
+                 PS5LOG_LOG("PW_WINE64 runtime_sync copy failed %s errno=%d", to, err);
+                 errno = err;
+@@ -1132,7 +1132,7 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
+  * user's saves and settings). Folders get mode 0777 so that eboot.bin, which runs as the sandbox
+  * user before Lapy, may write in them on later starts. runtime-stamp.txt is left to the runtime
+  * sync, which decides from it whether the XCL binaries are current. */
+-static int trinityxsx_fill_missing_tree(const char *src_dir, const char *dst_dir, unsigned *copied)
++static int rl_fill_missing_tree(const char *src_dir, const char *dst_dir, unsigned *copied)
+ {
+     if (mkdir(dst_dir, 0777) != 0 && errno != EEXIST) return -1;
+     (void)chmod(dst_dir, 0777);
+@@ -1156,12 +1156,12 @@ static int trinityxsx_fill_missing_tree(const char *src_dir, const char *dst_dir
+             break;
+         }
+         if (S_ISDIR(st.st_mode)) {
+-            if (trinityxsx_fill_missing_tree(from, to, copied) != 0) {
++            if (rl_fill_missing_tree(from, to, copied) != 0) {
+                 rc = -1;
+                 break;
+             }
+         } else if (S_ISREG(st.st_mode) && lstat(to, &have) != 0) {
+-            if (trinityxsx_copy_file_atomic(from, to) != 0) {
++            if (rl_copy_file_atomic(from, to) != 0) {
+                 int err = errno;
+                 PS5LOG_LOG("PW_WINE64 seed_repair copy failed %s errno=%d", to, err);
+                 errno = err;
+@@ -1177,17 +1177,17 @@ static int trinityxsx_fill_missing_tree(const char *src_dir, const char *dst_dir
+     return rc;
+ }
+ 
+-#define TRINITYXSX_SEED_COMPLETE "/prefix/.trinityxsx-seed-complete"
++#define RL_SEED_COMPLETE "/prefix/.recomplauncher-seed-complete"
+ 
+ /* Finish a first-time setup that eboot.bin could not: as the sandbox user it may be refused
+  * (EPERM / EACCES on folders or files the system owns, for example after a ProsperoStore install)
+  * or interrupted, and then hands over to the runner instead of going home. Elevated, the runner
+  * copies the missing parts of the seed's prefix/ and profiles/ and marks the prefix complete, so a
+  * later start skips the walk. */
+-static void trinityxsx_complete_seed_elevated(const char *root)
++static void rl_complete_seed_elevated(const char *root)
+ {
+     char marker[PATH_MAX], seed[PATH_MAX], dst[PATH_MAX];
+-    if (snprintf(marker, sizeof(marker), "%s" TRINITYXSX_SEED_COMPLETE, root) >= (int)sizeof(marker)) return;
++    if (snprintf(marker, sizeof(marker), "%s" RL_SEED_COMPLETE, root) >= (int)sizeof(marker)) return;
+     struct stat st;
+     if (lstat(marker, &st) == 0) return;
+     const char *seed_root = NULL;
+@@ -1199,7 +1199,7 @@ static void trinityxsx_complete_seed_elevated(const char *root)
+         }
+     }
+     if (!seed_root) {
+-        trinityxsx_startup("seed-repair-elevated", 4, errno);
++        rl_startup("seed-repair-elevated", 4, errno);
+         PS5LOG_LOG("PW_WINE64 seed_repair status=seed-unreadable uid=%ld", (long)getuid());
+         return;
+     }
+@@ -1209,42 +1209,42 @@ static void trinityxsx_complete_seed_elevated(const char *root)
+     for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+         if (snprintf(seed, sizeof(seed), "%s/data-seed/%s", seed_root, parts[i]) >= (int)sizeof(seed) ||
+             snprintf(dst, sizeof(dst), "%s/%s", root, parts[i]) >= (int)sizeof(dst)) {
+-            trinityxsx_startup("seed-repair-elevated", 3, ENAMETOOLONG);
++            rl_startup("seed-repair-elevated", 3, ENAMETOOLONG);
+             return;
+         }
+-        if (trinityxsx_fill_missing_tree(seed, dst, &copied) != 0) {
++        if (rl_fill_missing_tree(seed, dst, &copied) != 0) {
+             int err = errno;
+-            trinityxsx_startup("seed-repair-elevated", 1, err);
++            rl_startup("seed-repair-elevated", 1, err);
+             PS5LOG_LOG("PW_WINE64 seed_repair status=copy-failed part=%s errno=%d copied=%u", parts[i], err, copied);
+             /* only when the library cannot start without it; a file that does not matter is only logged */
+             char lst[PATH_MAX], exe[PATH_MAX];
+             if (snprintf(lst, sizeof(lst), "%s/profiles/profiles.lst", root) < (int)sizeof(lst) &&
+-                snprintf(exe, sizeof(exe), "%s/prefix/drive_c/XCL/xcl-library.exe", root) < (int)sizeof(exe) &&
++                snprintf(exe, sizeof(exe), "%s/prefix/drive_c/RecompLauncher/recomp-launcher-ps5.exe", root) < (int)sizeof(exe) &&
+                 (lstat(lst, &st) != 0 || !S_ISREG(st.st_mode) || lstat(exe, &st) != 0 || !S_ISREG(st.st_mode)))
+-                trinityxsx_problem("seed-repair-failed", err);
++                rl_problem("seed-repair-failed", err);
+             return;
+         }
+     }
+     int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0666);
+     if (fd >= 0) close(fd);
+-    trinityxsx_startup("seed-repair-elevated", 0, (int)copied);
++    rl_startup("seed-repair-elevated", 0, (int)copied);
+     PS5LOG_LOG("PW_WINE64 seed_repair status=complete copied=%u uid=%ld", copied, (long)getuid());
+ }
+ 
+-/* Refresh prefix/drive_c/XCL runtime binaries after Lapy elevates this process
++/* Refresh prefix/drive_c/RecompLauncher runtime binaries after Lapy elevates this process
+  * to UID 0, so files owned by UID 0 (e.g. FTP or prior ProsperoStore installs)
+  * update cleanly without EPERM while preserving saves, profiles, and games.
+  * /app0 is not visible once /data is granted, so the seed is looked for in
+  * every view of the title in runtime_roots, like the Wine runtime is. */
+-static void trinityxsx_sync_runtime_elevated(const char *root)
++static void rl_sync_runtime_elevated(const char *root)
+ {
+     char seed_xcl[PATH_MAX], seed_stamp[PATH_MAX], dst_prefix[PATH_MAX], dst_drive_c[PATH_MAX];
+     char dst_xcl[PATH_MAX], dst_stamp[PATH_MAX];
+     if (snprintf(dst_prefix, sizeof(dst_prefix), "%s/prefix", root) >= (int)sizeof(dst_prefix) ||
+         snprintf(dst_drive_c, sizeof(dst_drive_c), "%s/prefix/drive_c", root) >= (int)sizeof(dst_drive_c) ||
+-        snprintf(dst_xcl, sizeof(dst_xcl), "%s/prefix/drive_c/XCL", root) >= (int)sizeof(dst_xcl) ||
++        snprintf(dst_xcl, sizeof(dst_xcl), "%s/prefix/drive_c/RecompLauncher", root) >= (int)sizeof(dst_xcl) ||
+         snprintf(dst_stamp, sizeof(dst_stamp), "%s/runtime-stamp.txt", dst_xcl) >= (int)sizeof(dst_stamp)) {
+-        trinityxsx_startup("runtime-sync-elevated", 3, ENAMETOOLONG);
++        rl_startup("runtime-sync-elevated", 3, ENAMETOOLONG);
+         PS5LOG_LOG("PW_WINE64 runtime_sync status=path-too-long root=%s", root);
+         return;
+     }
+@@ -1253,11 +1253,11 @@ static void trinityxsx_sync_runtime_elevated(const char *root)
+     const char *seed_root = NULL;
+     int seed_err = ENOENT;
+     for (size_t i = 0; i < sizeof(runtime_roots) / sizeof(runtime_roots[0]); i++) {
+-        if (snprintf(seed_xcl, sizeof(seed_xcl), "%s/data-seed/prefix/drive_c/XCL", runtime_roots[i]) >=
++        if (snprintf(seed_xcl, sizeof(seed_xcl), "%s/data-seed/prefix/drive_c/RecompLauncher", runtime_roots[i]) >=
+                 (int)sizeof(seed_xcl) ||
+             snprintf(seed_stamp, sizeof(seed_stamp), "%s/runtime-stamp.txt", seed_xcl) >= (int)sizeof(seed_stamp)) {
+             seed_err = ENAMETOOLONG;
+-        } else if (trinityxsx_read_stamp(seed_stamp, a, sizeof(a), &la) != 0) {
++        } else if (rl_read_stamp(seed_stamp, a, sizeof(a), &la) != 0) {
+             seed_err = errno;
+         } else if (la == 0) {
+             seed_err = EINVAL; /* empty stamp */
+@@ -1268,14 +1268,14 @@ static void trinityxsx_sync_runtime_elevated(const char *root)
+         PS5LOG_LOG("PW_WINE64 runtime_sync seed not at %s/data-seed errno=%d", runtime_roots[i], seed_err);
+     }
+     if (!seed_root) {
+-        trinityxsx_startup("runtime-sync-elevated", 4, seed_err);
++        rl_startup("runtime-sync-elevated", 4, seed_err);
+         PS5LOG_LOG("PW_WINE64 runtime_sync status=seed-unreadable errno=%d uid=%ld", seed_err, (long)getuid());
+         return;
+     }
+     int dst_err = 0;
+-    if (trinityxsx_read_stamp(dst_stamp, b, sizeof(b), &lb) != 0) dst_err = errno;
++    if (rl_read_stamp(dst_stamp, b, sizeof(b), &lb) != 0) dst_err = errno;
+     if (dst_err == 0 && lb == la && memcmp(a, b, la) == 0) {
+-        trinityxsx_startup("runtime-current-elevated", 0, (int)getuid());
++        rl_startup("runtime-current-elevated", 0, (int)getuid());
+         PS5LOG_LOG("PW_WINE64 runtime_sync status=current seed=%s uid=%ld", seed_xcl, (long)getuid());
+         return;
+     }
+@@ -1283,27 +1283,27 @@ static void trinityxsx_sync_runtime_elevated(const char *root)
+                seed_xcl, dst_xcl, dst_err, dst_err ? 0u : (unsigned)lb, (long)getuid());
+     (void)mkdir(dst_prefix, 0777);
+     (void)mkdir(dst_drive_c, 0777);
+-    if (trinityxsx_copy_xcl_tree(seed_xcl, dst_xcl, 1) != 0) {
++    if (rl_copy_app_tree(seed_xcl, dst_xcl, 1) != 0) {
+         int err = errno;
+-        trinityxsx_startup("runtime-sync-elevated", 1, err);
++        rl_startup("runtime-sync-elevated", 1, err);
+         PS5LOG_LOG("PW_WINE64 runtime_sync status=copy-failed errno=%d uid=%ld", err, (long)getuid());
+         return;
+     }
+-    if (trinityxsx_copy_file_atomic(seed_stamp, dst_stamp) != 0) {
++    if (rl_copy_file_atomic(seed_stamp, dst_stamp) != 0) {
+         int err = errno;
+-        trinityxsx_startup("runtime-sync-elevated", 2, err);
++        rl_startup("runtime-sync-elevated", 2, err);
+         PS5LOG_LOG("PW_WINE64 runtime_sync status=stamp-failed errno=%d uid=%ld", err, (long)getuid());
+         return;
+     }
+-    trinityxsx_startup("runtime-updated-elevated", 0, (int)getuid());
++    rl_startup("runtime-updated-elevated", 0, (int)getuid());
+     PS5LOG_LOG("PW_WINE64 runtime_sync status=updated seed=%s uid=%ld", seed_xcl, (long)getuid());
+ }
+ 
+-/* If the single-program fixed profile (e.g. trinityxsx-library) is missing or
++/* If the single-program fixed profile (e.g. recomplauncher-library) is missing or
+  * unreadable even under forward-compatible parsing, preserve the broken file
+  * alongside it and restore the bundled seed profile from data-seed so the
+  * title can still boot instead of exiting with no-fixed-profile. */
+-static int trinityxsx_recover_fixed_profile(const char *root, const char *profile_id, int load_status)
++static int rl_recover_fixed_profile(const char *root, const char *profile_id, int load_status)
+ {
+     static uint8_t buf[PW_APP_PROFILE_MAX_BYTES];
+     static PwGameProfile check;
+@@ -1355,7 +1355,7 @@ static int trinityxsx_recover_fixed_profile(const char *root, const char *profil
+     struct stat st;
+     if (!profile_ok) {
+         if (lstat(dst_profile, &st) == 0) (void)rename(dst_profile, dst_broken);
+-        if (trinityxsx_copy_file_atomic(seed_profile, dst_profile) != 0) {
++        if (rl_copy_file_atomic(seed_profile, dst_profile) != 0) {
+             PS5LOG_LOG("PW_WINE64 fixed_profile recovery copy failed profile=%s errno=%d", profile_id, errno);
+             return -1;
+         }
+@@ -1367,7 +1367,7 @@ static int trinityxsx_recover_fixed_profile(const char *root, const char *profil
+             snprintf(seed_lst, sizeof(seed_lst), "%s/data-seed/profiles/profiles.lst", seed_root) <
+             (int)sizeof(seed_lst)) {
+             if (lstat(dst_lst, &st) == 0) (void)rename(dst_lst, dst_lst_broken);
+-            (void)trinityxsx_copy_file_atomic(seed_lst, dst_lst);
++            (void)rl_copy_file_atomic(seed_lst, dst_lst);
+         }
+     } else if (library.listed_by == PW_WINE_LIBRARY_INDEXED) {
+         int listed = 0;
+@@ -1419,27 +1419,27 @@ static int open_library(void)
+     int status;
+ 
+     status = pw_data_mount_request(&mount);
+-    trinityxsx_startup("data-mount", status, mount.elevated_after * 100 + mount.helper_completed * 10 + mount.helper_errno);
++    rl_startup("data-mount", status, mount.elevated_after * 100 + mount.helper_completed * 10 + mount.helper_errno);
+     if (status == 0) library_root = PW_WINE64_ROOT_DATA;
+     PS5LOG_LOG("PW_WINE64 data_mount data_before=%d elevated_before=%d helper_completed=%d "
+                "helper_errno=%d data_after=%d elevated_after=%d waited_ms=%d settled_ms=%d root=%s",
+                mount.data_before, mount.elevated_before, mount.helper_completed,
+                mount.helper_errno, mount.data_after, mount.elevated_after, mount.waited_ms,
+                mount.settled_ms, status == 0 ? library_root : "unavailable");
+-    if (status == 0) (void)unlink(TRINITYXSX_WINDOW_FLAG);
++    if (status == 0) (void)unlink(RL_WINDOW_FLAG);
+     if (!mount.elevated_after) {
+-        trinityxsx_startup("elevation-failed", mount.helper_errno, mount.helper_completed);
++        rl_startup("elevation-failed", mount.helper_errno, mount.helper_completed);
+         /* a helper that answered but did not elevate in time counts as a time-out (10) */
+-        trinityxsx_problem("elevation-failed",
++        rl_problem("elevation-failed",
+                            mount.helper_completed && !mount.helper_errno ? 10 : mount.helper_errno);
+     }
+     if (status != 0) return -1;
+-    if (mount.elevated_after) trinityxsx_complete_seed_elevated(library_root);
+-    trinityxsx_sync_runtime_elevated(library_root);
++    if (mount.elevated_after) rl_complete_seed_elevated(library_root);
++    rl_sync_runtime_elevated(library_root);
+     status = pw_wine_library_load(&library, library_root);
+     populate_catalog();
+     if (single_program() && (status != PW_OK || !find_catalog_app(fixed_profile))) {
+-        if (trinityxsx_recover_fixed_profile(library_root, fixed_profile, status) == 0) {
++        if (rl_recover_fixed_profile(library_root, fixed_profile, status) == 0) {
+             status = pw_wine_library_load(&library, library_root);
+             populate_catalog();
+         }
+@@ -1524,13 +1524,13 @@ static void post_netinput(int (*post_input)(const PwWineInput *), const PwNetInp
+ 
+ /* A PC's keyboard and mouse ([input] remote in the game's profile): the
+  * txin-sender datagrams, the title's own web page, both, or neither. The
+- * profile is read again every few seconds, so TrinityXSX's settings switch it
++ * profile is read again every few seconds, so RecompLauncher's settings switch it
+  * while the title runs, and the Touchpad menu can also switch it live and save
+  * it back to the library's profile. What the mode is, the page's address and
+  * PIN, and live PC session state go to <data>/netinput.txt for the library to
+  * show and to the in-game menu. The PIN is kept in <data>/netinput.pin, so the
+  * library and the games it starts share it and a page carries on across them. */
+-#define REMOTE_SETTINGS_PROFILE "trinityxsx-library"
++#define REMOTE_SETTINGS_PROFILE "recomplauncher-library"
+ enum {
+     PC_SESSION_NONE = 0,
+     PC_SESSION_CONNECTED = 1,
+@@ -1544,7 +1544,7 @@ enum {
+ static struct {
+     int mode;                   /* PW_GAME_REMOTE_* in use */
+     int status;                 /* PW_OK when requested listener(s) are open */
+-    int last_profile_mode;      /* last value seen in trinityxsx-library.profile, or -1 */
++    int last_profile_mode;      /* last value seen in recomplauncher-library.profile, or -1 */
+     int udp_open;               /* 1 when UDP 9396 listener is open */
+     int web_open;               /* 1 when TCP 8361 web listener is open */
+     PwNetInputPs5 udp;
+@@ -2243,15 +2243,15 @@ int main(int argc, char **argv)
+     pw_osk_ps5_preload(osk_log);
+     if (open_library() != 0) {
+         PS5LOG_LOG("PW_WINE64 startup blocked reason=library-unavailable root=%s", library_root);
+-        trinityxsx_startup("startup-blocked", 1, 0);
+-        trinityxsx_problem("library-unavailable", 0);
++        rl_startup("startup-blocked", 1, 0);
++        rl_problem("library-unavailable", 0);
+         ps5log_close("library-unavailable");
+         return 1;
+     }
+     (void)pw_wine_launch_parse(argc, argv, catalog, catalog_count, &launch);
+     status = pw_diagnostics_open(library_root, PW_BUILD_ID,
+                                  launch.app ? launch.app->id : "launcher", launch.cycle);
+-    trinityxsx_startup("library-ready", status, launch.mode);
++    rl_startup("library-ready", status, launch.mode);
+     PS5LOG_LOG("PW_WINE64 args argc=%d mode=%s profile=%s cycle=%u refused=%u", argc,
+                launch.mode == PW_WINE_LAUNCH_GAME ? "game" : "launcher",
+                launch.app ? launch.app->id : "-", (unsigned)launch.cycle, launch.refused);
+@@ -2260,8 +2260,8 @@ int main(int argc, char **argv)
+         for (uint32_t i = 0; i < catalog_count; i++)
+             if (!strcmp(catalog[i].id, fixed_profile)) restart_title(&catalog[i], launch.cycle, "fixed-profile");
+         PS5LOG_LOG("PW_WINE64 startup blocked reason=no-fixed-profile profile=%s", fixed_profile);
+-        trinityxsx_startup("startup-blocked", 2, 0);
+-        trinityxsx_problem("no-fixed-profile", 0);
++        rl_startup("startup-blocked", 2, 0);
++        rl_problem("no-fixed-profile", 0);
+         ps5log_close("no-fixed-profile");
+         return 1;
+     }
+@@ -2326,7 +2326,7 @@ int main(int argc, char **argv)
+          * when starting in Mouse & Keyboard mode so live Touchpad switching to
+          * Gamepad works seamlessly. */
+         if (game_input.mode == PW_GAME_INPUT_XINPUT ||
+-            (launch.app && strcmp(launch.app->id, "trinityxsx-library") != 0))
++            (launch.app && strcmp(launch.app->id, "recomplauncher-library") != 0))
+             extra[config.extra_env_count++] = (PwWineStartEnv){ "SDL_JOYSTICK_RAWINPUT", "0" };
+         /* [runtime]: opt-in runtime settings for this game. */
+         {
+@@ -2442,7 +2442,7 @@ int main(int argc, char **argv)
+     {
+         static PwFdForward forward_stderr = { -1, "WINESERVER" }, forward_stdout = { -1, "STDOUT" };
+         status = capture_fd(2, &forward_stderr);
+-        trinityxsx_startup("stderr-capture", status, 0);
++        rl_startup("stderr-capture", status, 0);
+         if (status != 0) PS5LOG_LOG("PW_WINE64 fd2_capture=failed status=%d", status);
+         status = capture_fd(1, &forward_stdout);
+         if (status != 0) PS5LOG_LOG("PW_WINE64 fd1_capture=failed status=%d", status);
+@@ -2451,9 +2451,9 @@ int main(int argc, char **argv)
+     if (!strcmp(library_root, PW_WINE64_ROOT_DATA))
+         setenv("WINE_PS5_SERVER_STARTUP_LOG", PW_WINE64_ROOT_DATA "/wineserver-startup.log", 1);
+     status = pw_wine_start_load(&start, &config, &ops);
+-    trinityxsx_startup("wine-module-load", status, start.stage);
+-    trinityxsx_startup("wine-module-entry", start.module, start.module_start_result);
+-    if (status != PW_OK) trinityxsx_problem("wine-start-failed", start.stage);
++    rl_startup("wine-module-load", status, start.stage);
++    rl_startup("wine-module-entry", start.module, start.module_start_result);
++    if (status != PW_OK) rl_problem("wine-start-failed", start.stage);
+     PS5LOG_LOG("PW_WINE64 load status=%d stage=%d module=0x%x segments=%u module_start=%d "
+                "adopted=%d stats=%d", status, start.stage, (unsigned)start.module,
+                start.segment_count, start.module_start_result, start.adopted != NULL,
+@@ -2474,7 +2474,7 @@ int main(int argc, char **argv)
+         /* Resolve XInput controller hooks even when starting in keyboard/mouse
+          * mode for games so the Touchpad menu can toggle live between Gamepad
+          * and Mouse & Keyboard without restarting. */
+-        allow_input_toggle = launch.app && strcmp(launch.app->id, "trinityxsx-library") != 0;
++        allow_input_toggle = launch.app && strcmp(launch.app->id, "recomplauncher-library") != 0;
+         if (game_input.mode == PW_GAME_INPUT_XINPUT || allow_input_toggle) {
+             set_pad = (void (*)(const PwWinePad *))
+                 (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_set_pad");
+@@ -2540,11 +2540,11 @@ int main(int argc, char **argv)
+         }
+         {
+             int is_library_app = launch.app && launch.app->id &&
+-                                 strcmp(launch.app->id, "trinityxsx-library") == 0;
++                                 strcmp(launch.app->id, "recomplauncher-library") == 0;
+             if (is_library_app) {
+-                snprintf(loading.title, sizeof(loading.title), "TRINITYXSX");
+-                snprintf(loading.detail, sizeof(loading.detail), "LOADING GAME LIBRARY...");
+-                snprintf(loading.hint, sizeof(loading.hint), "XBOX SERIES + PC/GOG LAUNCHER");
++                snprintf(loading.title, sizeof(loading.title), "RECOMPLAUNCHER");
++                snprintf(loading.detail, sizeof(loading.detail), "LOADING RECOMP CATALOG AND LIBRARY...");
++                snprintf(loading.hint, sizeof(loading.hint), "STATIC RECOMPILATION LAUNCHER FOR PS5");
+             } else {
+                 const char *app_name = (launch.app && launch.app->name && launch.app->name[0])
+                     ? launch.app->name : "LAUNCHING GAME";
+@@ -2605,14 +2605,14 @@ int main(int argc, char **argv)
+                        mapped == 0 ? host_dir : "-", cwd_status);
+         }
+         status = pw_wine_start_environment(&start, &config, &ops);
+-        trinityxsx_startup("wine-environment", status, start.stage);
+-        if (status != PW_OK) trinityxsx_problem("wine-start-failed", start.stage);
++        rl_startup("wine-environment", status, start.stage);
++        if (status != PW_OK) rl_problem("wine-start-failed", start.stage);
+         PS5LOG_LOG("PW_WINE64 environment status=%d", status);
+     }
+     if (status == PW_OK) {
+         status = pw_wine_start_run(&start, &config, &ops);
+-        trinityxsx_startup("wine-thread", status, start.stage);
+-        if (status != PW_OK) trinityxsx_problem("wine-start-failed", start.stage);
++        rl_startup("wine-thread", status, start.stage);
++        if (status != PW_OK) rl_problem("wine-start-failed", start.stage);
+         PS5LOG_LOG("PW_WINE64 run status=%d", status);
+     }
+ #if PW_WINE64_SCRIPT
+@@ -2806,7 +2806,7 @@ int main(int argc, char **argv)
+                 pad_state = state;
+             }
+         }
+-        /* The TrinityXSX Touchpad quick menu and the on-screen keyboard take
++        /* The RecompLauncher Touchpad quick menu and the on-screen keyboard take
+          * the pad in turn while open: the game sees the pad idle, and closing
+          * buttons stay withheld until released. */
+         static struct pw_title_menu menu_snapshot;
+@@ -2841,7 +2841,7 @@ int main(int argc, char **argv)
+ 
+                 /* Left-half touchpad clicks belong to the game as Xbox Back/Select
+                  * (0x0020); two-finger clicks open the PS5 OSK. Right-half clicks
+-                 * (or L3+R3, or either half while already open) toggle TrinityXSX menu.
++                 * (or L3+R3, or either half while already open) toggle RecompLauncher menu.
+                  * touch_left and touch_fingers describe the pad's last click and stay
+                  * set after it, so they only judge a click the pad makes this frame:
+                  * the PC's F9 (remote_menu_held) always toggles the menu. */
+@@ -2946,7 +2946,7 @@ int main(int argc, char **argv)
+                     menu_drawn_open = 0; /* redraw menu with notice banner */
+                 } else if (view.action == PW_GAME_MENU_ACTION_RESTART_GAME) {
+                     intentional_exit = 1;
+-                    if (!launch.app || !launch.app->id || strcmp(launch.app->id, "trinityxsx-library") == 0) {
++                    if (!launch.app || !launch.app->id || strcmp(launch.app->id, "recomplauncher-library") == 0) {
+                         char flag_path[256];
+                         snprintf(flag_path, sizeof(flag_path), "%s/restart_game.flag", PW_WINE64_ROOT_DATA);
+                         int ffd = open(flag_path, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+@@ -2963,15 +2963,15 @@ int main(int argc, char **argv)
+                     pw_osk_open(&osk);
+                 } else if (view.action == PW_GAME_MENU_ACTION_LIBRARY) {
+                     intentional_exit = 1;
+-                    trinityxsx_clear_active_launch(PW_WINE64_ROOT_DATA);
+-                    const PwWineApp *lib_app = find_catalog_app("trinityxsx-library");
++                    rl_clear_active_launch(PW_WINE64_ROOT_DATA);
++                    const PwWineApp *lib_app = find_catalog_app("recomplauncher-library");
+                     PS5LOG_LOG("PW_WINE64 menu action=library");
+                     if (rumble) (void)pw_pad_ps5_vibrate(&pad, 0, 0);
+                     restart_title(lib_app ? lib_app : launch.app, launch.cycle + 1u, "menu-library");
+                     break;
+                 } else if (view.action == PW_GAME_MENU_ACTION_EXIT) {
+                     intentional_exit = 1;
+-                    trinityxsx_clear_active_launch(PW_WINE64_ROOT_DATA);
++                    rl_clear_active_launch(PW_WINE64_ROOT_DATA);
+                     PS5LOG_LOG("PW_WINE64 menu action=exit");
+                     if (rumble) (void)pw_pad_ps5_vibrate(&pad, 0, 0);
+                     leave_to_home("menu-exit");
+@@ -3304,7 +3304,7 @@ int main(int argc, char **argv)
+         }
+     }
+     PS5LOG_LOG("PW_WINE64 done status=%d stage=%d", status, start.stage);
+-    trinityxsx_startup("wine-run-ended", status, start.stage);
++    rl_startup("wine-run-ended", status, start.stage);
+     if (status != PW_OK) restart_title(NULL, launch.cycle + 1u, "start-failed");
+     pw_diagnostics_close(status == PW_OK ? "wine64-restart-failed" : "wine64-start-failed");
+     _exit(1);
+diff --git a/src/pw_game_menu.c b/src/pw_game_menu.c
+index d0e19c4..4ccc22a 100644
+--- a/src/pw_game_menu.c
++++ b/src/pw_game_menu.c
+@@ -90,7 +90,7 @@ static int build_lines(const PwGameMenu *menu, MenuLine *out)
+     };
+     out[n++] = (MenuLine){
+         menu->pending_confirm == ACTION_LIBRARY ? "CONFIRM RETURN TO LIBRARY? (PRESS X)"
+-                                                : "RETURN TO TRINITYXSX LIBRARY",
++                                                : "RETURN TO RECOMPLAUNCHER",
+         ACTION_LIBRARY
+     };
+     out[n++] = (MenuLine){
+@@ -125,7 +125,7 @@ static void snapshot_of(const PwGameMenu *menu, struct pw_title_menu *snapshot)
+     snapshot->lines = (uint32_t)count;
+     snapshot->selected = menu->cursor >= count ? count - 1 : menu->cursor;
+     snprintf(snapshot->title, sizeof(snapshot->title), "%s",
+-             menu->page == PW_GAME_MENU_PAGE_SETTINGS ? "TRINITYXSX SETTINGS" : "TRINITYXSX MENU");
++             menu->page == PW_GAME_MENU_PAGE_SETTINGS ? "RECOMPLAUNCHER SETTINGS" : "RECOMPLAUNCHER MENU");
+     for (int i = 0; i < count; i++)
+         snprintf(snapshot->line[i], sizeof(snapshot->line[i]), "%s", lines[i].text);
+ }
+diff --git a/src/pw_launcher_render.c b/src/pw_launcher_render.c
+index 59eaa7d..591f0a0 100644
+--- a/src/pw_launcher_render.c
++++ b/src/pw_launcher_render.c
+@@ -363,7 +363,7 @@ int pw_launcher_render_menu(const struct pw_title_menu *menu,const char *telemet
+     rounded(&c,px,py,pw,ph,18,panel,panel);
+     fill(&c,px,py,pw,6,mint);
+ 
+-    const char *heading=menu->title[0]?menu->title:"TRINITYXSX MENU";
++    const char *heading=menu->title[0]?menu->title:"RECOMPLAUNCHER MENU";
+     text(&c,px+52,py+34,heading,5,snow,pw-104);
+ 
+     /* Live FPS / VRAM telemetry pill written by XCL (or LIBRARY / IDLE). */
+diff --git a/src/pw_spinner.c b/src/pw_spinner.c
+index 91f3513..889da9a 100644
+--- a/src/pw_spinner.c
++++ b/src/pw_spinner.c
+@@ -158,7 +158,7 @@ static uint32_t card_lerp(uint32_t a, uint32_t b, uint32_t num, uint32_t den)
+ void pw_spinner_draw_card(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t stride,
+                           uint32_t step, const char *title, const char *detail, const char *hint)
+ {
+-    const uint32_t bg = 0x000e171du;       /* TrinityXSX slate-teal background */
++    const uint32_t bg = 0x000e171du;       /* RecompLauncher slate-teal background */
+     const uint32_t panel = 0x0018252cu;    /* elevated card surface */
+     const uint32_t border = 0x00263b46u;   /* subtle card rim */
+     const uint32_t mint = 0x0085e6bdu;     /* primary accent */
+@@ -208,7 +208,7 @@ void pw_spinner_draw_card(uint32_t *pixels, uint32_t width, uint32_t height, uin
+ 
+     card_draw_centered(pixels, width, height, stride,
+                        card_y + (card_h * 52) / 100, inner_w, title_scale, snow,
+-                       (title && title[0]) ? title : "TRINITYXSX");
++                       (title && title[0]) ? title : "RECOMPLAUNCHER");
+     card_draw_centered(pixels, width, height, stride,
+                        card_y + (card_h * 68) / 100, inner_w, sub_scale, mint,
+                        detail);
+diff --git a/src/pw_webinput_page.c b/src/pw_webinput_page.c
+index fed0675..855b64f 100644
+--- a/src/pw_webinput_page.c
++++ b/src/pw_webinput_page.c
+@@ -1,5 +1,5 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+-/* Generated by TrinityXSX's tools/netinput-sender/make_page_c.py from its src/web/index.html;
++/* Generated by RecompLauncher's tools/netinput-sender/make_page_c.py from its src/web/index.html;
+  * do not edit: change the page there and run the script again. */
+ #include "pw_webinput.h"
+ 
+@@ -9,7 +9,7 @@ const char pw_webinput_page[] =
+     "<head>\012"
+     "<meta charset=\042utf-8\042>\012"
+     "<meta name=\042viewport\042 content=\042width=device-width, initial-scale=1\042>\012"
+-    "<title>TrinityXSX \302\267 keyboard &amp; mouse</title>\012"
++    "<title>RecompLauncher \302\267 keyboard &amp; mouse</title>\012"
+     "<style>\012"
+     "  :root {\012"
+     "    --bg: #0d1016; --panel: #161b24; --line: #273041; --text: #e8edf5; --muted: #93a0b4;\012"
+@@ -98,7 +98,7 @@ const char pw_webinput_page[] =
+     "const PANIC_MS = 1500;\012"
+     "const pl = (navigator.languages || [navigator.language || \042\042]).some((l) => String(l).toLowerCase().startsWith(\042pl\042));\012"
+     "const T = pl \077 {\012"
+-    "  title: \042TrinityXSX \302\267 klawiatura i mysz\042,\012"
++    "  title: \042RecompLauncher \302\267 klawiatura i mysz\042,\012"
+     "  sub: \042Steruj gr\304\205 na PS5 klawiatur\304\205 i mysz\304\205 tego komputera.\042,\012"
+     "  go: \042Pe\305\202ny ekran\042,\012"
+     "  addr: \042Adres PS5\042,\012"
+@@ -111,7 +111,7 @@ const char pw_webinput_page[] =
+     "  escKeyPs5: \042Esc\042, escPs5: \042zatrzymuje wszystko i wychodzi z pe\305\202nego ekranu; do gry Esc wysy\305\202a klawisz ` (pod Esc)\042,\012"
+     "  ready: \042Naci\305\233nij Ctrl+Alt+F12, aby zacz\304\205\304\207 przechwytywanie\042,\012"
+     "  readySmall: \042Przytrzymaj Esc, aby wyj\305\233\304\207\042,\012"
+-    "  menu: \042menu Touchpada TrinityXSX: strza\305\202ki \342\206\221\342\206\223 wybieraj\304\205, Enter zatwierdza, Backspace lub F9 zamyka\042,\012"
++    "  menu: \042menu Touchpada RecompLauncher: strza\305\202ki \342\206\221\342\206\223 wybieraj\304\205, Enter zatwierdza, Backspace lub F9 zamyka\042,\012"
+     "  readySmallPs5: \042Esc wychodzi \302\267 w grze Esc to klawisz ` \302\267 F9 to menu Touchpada\042,\012"
+     "  capturing: \042Przechwytywanie \302\267 Ctrl+Alt+F12 zatrzymuje\042,\012"
+     "  capturingSmall: \042przytrzymaj Esc, aby wyj\305\233\304\207 \302\267 F9 to menu Touchpada\042,\012"
+@@ -124,7 +124,7 @@ const char pw_webinput_page[] =
+     "  needAddr: \042Wpisz adres PS5 (np. 192.168.1.170).\042, needPin: \042Wpisz PIN z menu Touchpada na PS5.\042,\012"
+     "  connecting: \042\305\201\304\205czenie z pomocnikiem\342\200\246\042, helper: \042Pomocnik dzia\305\202a.\042,\012"
+     "  helperGone: \042Pomocnik txin-sender nie dzia\305\202a. Uruchom go ponownie i od\305\233wie\305\274 stron\304\231.\042,\012"
+-    "  badPin: \042PS5 nie przyj\304\205\305\202 po\305\202\304\205czenia: z\305\202y PIN, zbyt wiele pr\303\263b albo w ustawieniach TrinityXSX nie wybrano trybu Przegl\304\205darka (lub Przegl\304\205darka + txin-sender).\042,\012"
++    "  badPin: \042PS5 nie przyj\304\205\305\202 po\305\202\304\205czenia: z\305\202y PIN, zbyt wiele pr\303\263b albo w ustawieniach RecompLauncher nie wybrano trybu Przegl\304\205darka (lub Przegl\304\205darka + txin-sender).\042,\012"
+     "  ps5Gone: \042Po\305\202\304\205czenie z PS5 przerwane.\042,\012"
+     "  ps5Retry: \042Po\305\202\304\205czenie z PS5 przerwane (mo\305\274e uruchamia si\304\231 gra). \305\201\304\205cz\304\231 ponownie\342\200\246\042,\012"
+     "  ps5Back: \042Zn\303\263w po\305\202\304\205czono z PS5. Kliknij Pe\305\202ny ekran, \305\274eby gra\304\207 dalej.\042,\012"
+@@ -133,7 +133,7 @@ const char pw_webinput_page[] =
+     "  ps5: (a) => `Po\305\202\304\205czono z PS5 (${a})`,\012"
+     "  noFull: \042Bez pe\305\202nego ekranu: Esc zwalnia mysz, a Alt+Tab i klawisz Windows zostaj\304\205 na komputerze. Przytrzymaj Esc, aby wyj\305\233\304\207\042,\012"
+     "} : {\012"
+-    "  title: \042TrinityXSX \302\267 keyboard & mouse\042,\012"
++    "  title: \042RecompLauncher \302\267 keyboard & mouse\042,\012"
+     "  sub: \042Play the game on your PS5 with this computer's keyboard and mouse.\042,\012"
+     "  go: \042Full screen\042,\012"
+     "  addr: \042PS5 address\042,\012"
+@@ -146,7 +146,7 @@ const char pw_webinput_page[] =
+     "  escKeyPs5: \042Esc\042, escPs5: \042stops everything and leaves full screen; the ` key (below Esc) sends Esc to the game\042,\012"
+     "  ready: \042Press Ctrl+Alt+F12 to start capturing\042,\012"
+     "  readySmall: \042Hold Esc to leave\042,\012"
+-    "  menu: \042TrinityXSX's Touchpad menu: the \342\206\221\342\206\223 arrows choose, Enter confirms, Backspace or F9 closes it\042,\012"
++    "  menu: \042RecompLauncher's Touchpad menu: the \342\206\221\342\206\223 arrows choose, Enter confirms, Backspace or F9 closes it\042,\012"
+     "  readySmallPs5: \042Esc leaves \302\267 in the game, ` is Esc \302\267 F9 is the Touchpad menu\042,\012"
+     "  capturing: \042Capturing \302\267 Ctrl+Alt+F12 stops\042,\012"
+     "  capturingSmall: \042hold Esc to leave \302\267 F9 is the Touchpad menu\042,\012"
+@@ -159,7 +159,7 @@ const char pw_webinput_page[] =
+     "  needAddr: \042Enter the PS5's address (e.g. 192.168.1.170).\042, needPin: \042Enter the PIN from the PS5's Touchpad menu.\042,\012"
+     "  connecting: \042Connecting to the helper\342\200\246\042, helper: \042Helper running.\042,\012"
+     "  helperGone: \042The txin-sender helper is not running. Start it again and reload this page.\042,\012"
+-    "  badPin: \042The PS5 refused: wrong PIN, too many tries, or TrinityXSX's settings do not have Browser (or Browser + txin-sender) selected.\042,\012"
++    "  badPin: \042The PS5 refused: wrong PIN, too many tries, or RecompLauncher's settings do not have Browser (or Browser + txin-sender) selected.\042,\012"
+     "  ps5Gone: \042The connection to the PS5 was lost.\042,\012"
+     "  ps5Retry: \042The connection to the PS5 dropped (a game starting\077). Reconnecting\342\200\246\042,\012"
+     "  ps5Back: \042Connected to the PS5 again. Click Full screen to carry on.\042,\012"
+@@ -441,4 +441,4 @@ const char pw_webinput_page[] =
+     "</script>\012"
+     "</body>\012"
+     "</html>\012";
+-const size_t pw_webinput_page_length = 22695;
++const size_t pw_webinput_page_length = sizeof(pw_webinput_page) - 1;
+diff --git a/tests/test_pw_app_profile.c b/tests/test_pw_app_profile.c
+index 04e507d..003e2fb 100644
+--- a/tests/test_pw_app_profile.c
++++ b/tests/test_pw_app_profile.c
+@@ -57,10 +57,10 @@ static void test_compat(void)
+     uint32_t ignored = 99u;
+     const char *future =
+         "[application]\n"
+-        "id = trinityxsx-library\n"
+-        "name = TrinityXSX\n"
+-        "executable = C:\\XCL\\xcl-library.exe\n"
+-        "working_directory = C:\\XCL\n"
++        "id = recomplauncher-library\n"
++        "name = RecompLauncher\n"
++        "executable = C:\\RecompLauncher\\recomp-launcher-ps5.exe\n"
++        "working_directory = C:\\RecompLauncher\n"
+         "prefix = default\n"
+         "runtime = wine-wow64\n"
+         "architecture = pe64\n"
+@@ -71,7 +71,7 @@ static void test_compat(void)
+     assert(parse_text(future, &p) == PW_ERR_UNSUPPORTED);
+     assert(pw_app_profile_parse_compat((const uint8_t *)future, strlen(future),
+                                        &p, &ignored) == PW_OK);
+-    assert(ignored == 2u && strcmp(p.id, "trinityxsx-library") == 0 &&
++    assert(ignored == 2u && strcmp(p.id, "recomplauncher-library") == 0 &&
+            p.architecture == PW_APP_ARCH_PE64 && p.graphics == PW_APP_GRAPHICS_DXVK);
+ 
+     /* Known critical fields and required fields remain strictly enforced. */
+diff --git a/tests/test_pw_game_menu.c b/tests/test_pw_game_menu.c
+index f6bed8f..f782e95 100644
+--- a/tests/test_pw_game_menu.c
++++ b/tests/test_pw_game_menu.c
+@@ -43,12 +43,12 @@ int main(void)
+     /* Touchpad opens the main menu: the game sees everything it held released. */
+     assert(tick(SQUARE | TOUCHPAD));
+     assert_view(0, 0, SQUARE | L3, 1);
+-    assert(shown.open && shown.lines == 6 && !strcmp(shown.title, "TRINITYXSX MENU"));
++    assert(shown.open && shown.lines == 6 && !strcmp(shown.title, "RECOMPLAUNCHER MENU"));
+     assert(!strcmp(shown.line[0], "RESUME"));
+     assert(!strcmp(shown.line[1], "SETTINGS >"));
+     assert(!strcmp(shown.line[2], "ON-SCREEN KEYBOARD"));
+     assert(!strcmp(shown.line[3], "RESTART GAME"));
+-    assert(!strcmp(shown.line[4], "RETURN TO TRINITYXSX LIBRARY"));
++    assert(!strcmp(shown.line[4], "RETURN TO RECOMPLAUNCHER"));
+     assert(!strcmp(shown.line[5], "EXIT TO PS5 HOME"));
+     assert(shown.selected == 0);
+ 
+@@ -57,7 +57,7 @@ int main(void)
+     assert_view(0, 0, 0, 1);
+     assert(tick(DOWN) && shown.selected == 1);
+     assert(tick(0) && tick(CROSS));
+-    assert(menu.open && shown.open && !strcmp(shown.title, "TRINITYXSX SETTINGS"));
++    assert(menu.open && shown.open && !strcmp(shown.title, "RECOMPLAUNCHER SETTINGS"));
+     assert(shown.lines == 3 && shown.selected == 0);
+     assert(strstr(shown.line[0], "GAMEPAD") != NULL);
+     assert(!strcmp(shown.line[1], "SAVE DIAGNOSTIC DUMP"));
+@@ -80,25 +80,25 @@ int main(void)
+ 
+     /* Reopen -> enters main menu; enter SETTINGS -> INPUT MODE shows MOUSE+KB and toggles back. */
+     assert(!tick(0));
+-    assert(tick(TOUCHPAD) && shown.open && !strcmp(shown.title, "TRINITYXSX MENU"));
++    assert(tick(TOUCHPAD) && shown.open && !strcmp(shown.title, "RECOMPLAUNCHER MENU"));
+     assert(tick(0) && tick(DOWN) && shown.selected == 1);
+-    assert(tick(0) && tick(CROSS) && !strcmp(shown.title, "TRINITYXSX SETTINGS"));
++    assert(tick(0) && tick(CROSS) && !strcmp(shown.title, "RECOMPLAUNCHER SETTINGS"));
+     assert(strstr(shown.line[0], "MOUSE+KB") != NULL && shown.selected == 0);
+     assert(tick(0) && !tick(CROSS));
+     assert(view.action == PW_GAME_MENU_ACTION_TOGGLE_INPUT && menu.input_mouse_kb == 0);
+ 
+     /* Circle inside SETTINGS returns to main menu with cursor on SETTINGS >; Circle again closes. */
+-    assert(!tick(0) && tick(L3 | R3) && shown.open && !strcmp(shown.title, "TRINITYXSX MENU"));
+-    assert(tick(0) && tick(DOWN) && tick(0) && tick(CROSS) && !strcmp(shown.title, "TRINITYXSX SETTINGS"));
+-    assert(tick(0) && tick(CIRCLE) && menu.open && !strcmp(shown.title, "TRINITYXSX MENU") && shown.selected == 1);
++    assert(!tick(0) && tick(L3 | R3) && shown.open && !strcmp(shown.title, "RECOMPLAUNCHER MENU"));
++    assert(tick(0) && tick(DOWN) && tick(0) && tick(CROSS) && !strcmp(shown.title, "RECOMPLAUNCHER SETTINGS"));
++    assert(tick(0) && tick(CIRCLE) && menu.open && !strcmp(shown.title, "RECOMPLAUNCHER MENU") && shown.selected == 1);
+     assert(tick(0) && !tick(CIRCLE) && !menu.open && view.action == PW_GAME_MENU_ACTION_NONE);
+ 
+     /* < BACK returns to main menu on SETTINGS >; Touchpad from SETTINGS closes the whole menu. */
+     assert(!tick(0) && tick(TOUCHPAD) && tick(0) && tick(DOWN) && tick(0) && tick(CROSS));
+-    assert(!strcmp(shown.title, "TRINITYXSX SETTINGS"));
++    assert(!strcmp(shown.title, "RECOMPLAUNCHER SETTINGS"));
+     assert(tick(0) && tick(UP) && !strcmp(shown.line[shown.selected], "< BACK"));
+-    assert(tick(0) && tick(CROSS) && menu.open && !strcmp(shown.title, "TRINITYXSX MENU") && shown.selected == 1);
+-    assert(tick(0) && tick(CROSS) && !strcmp(shown.title, "TRINITYXSX SETTINGS"));
++    assert(tick(0) && tick(CROSS) && menu.open && !strcmp(shown.title, "RECOMPLAUNCHER MENU") && shown.selected == 1);
++    assert(tick(0) && tick(CROSS) && !strcmp(shown.title, "RECOMPLAUNCHER SETTINGS"));
+     assert(tick(0) && !tick(TOUCHPAD) && !menu.open && menu.page == PW_GAME_MENU_PAGE_MAIN);
+ 
+     /* Without keyboard, main menu has 5 core lines; SETTINGS has diagnostic dump + < BACK. */
+@@ -108,7 +108,7 @@ int main(void)
+     assert(!strcmp(shown.line[0], "RESUME") && !strcmp(shown.line[1], "SETTINGS >"));
+     assert(!strcmp(shown.line[2], "RESTART GAME"));
+     assert(tick(0) && tick(DOWN) && tick(0) && tick(CROSS));
+-    assert(!strcmp(shown.title, "TRINITYXSX SETTINGS") && shown.lines == 2);
++    assert(!strcmp(shown.title, "RECOMPLAUNCHER SETTINGS") && shown.lines == 2);
+     assert(!strcmp(shown.line[0], "SAVE DIAGNOSTIC DUMP") && !strcmp(shown.line[1], "< BACK"));
+     assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_DUMP_DIAG);
+ 
+@@ -121,7 +121,7 @@ int main(void)
+     held = 0;
+     assert(tick(TOUCHPAD) && shown.open && shown.lines == 6);
+     assert(tick(0) && tick(DOWN) && tick(0) && tick(CROSS));
+-    assert(!strcmp(shown.title, "TRINITYXSX SETTINGS") && shown.lines == 4);
++    assert(!strcmp(shown.title, "RECOMPLAUNCHER SETTINGS") && shown.lines == 4);
+     assert(strstr(shown.line[1], "PC INPUT: OFF") != NULL);
+     assert(tick(0) && tick(DOWN) && shown.selected == 1);
+     assert(tick(0) && tick(CROSS));
+@@ -142,7 +142,7 @@ int main(void)
+     assert(!tick(CROSS) && !menu.open);
+     assert(view.action == PW_GAME_MENU_ACTION_TOGGLE_PC_PAD && menu.pc_hide_pad == 1);
+     assert(!tick(0) && tick(TOUCHPAD) && tick(0) && tick(DOWN) && tick(0) && tick(CROSS));
+-    assert(!strcmp(shown.title, "TRINITYXSX SETTINGS"));
++    assert(!strcmp(shown.title, "RECOMPLAUNCHER SETTINGS"));
+     assert(strstr(shown.line[0], "PAD HIDDEN") != NULL);
+     assert(strstr(shown.line[1], "RESTORE GAMEPAD") != NULL);
+     /* Selecting INPUT MODE clears the temporary PC pad-hide override. */
+@@ -193,7 +193,7 @@ int main(void)
+     held = 0;
+     assert(tick(TOUCHPAD) && shown.open && shown.lines == 5);
+     assert(tick(0) && tick(DOWN) && tick(0) && tick(CROSS));
+-    assert(!strcmp(shown.title, "TRINITYXSX SETTINGS") && shown.lines == 3 && shown.selected == 0);
++    assert(!strcmp(shown.title, "RECOMPLAUNCHER SETTINGS") && shown.lines == 3 && shown.selected == 0);
+     assert(strstr(shown.line[0], "NOTIFICATIONS: ON") != NULL);
+     assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_TOGGLE_TOASTS);
+     assert(menu.toasts_enabled == 0 && strstr(shown.line[0], "NOTIFICATIONS: OFF") != NULL);
+diff --git a/tests/test_pw_game_profile.c b/tests/test_pw_game_profile.c
+index e7ab491..88268c9 100644
+--- a/tests/test_pw_game_profile.c
++++ b/tests/test_pw_game_profile.c
+@@ -646,7 +646,7 @@ static void test_compat(void)
+         "cpu = future_jit\n"
+         "[debug]\n"
+         "winedebug = err+all\n"
+-        "env = DXVK_LOG_PATH=C:/XCL\n"
++        "env = DXVK_LOG_PATH=C:/RecompLauncher\n"
+         "future_trace = ring\n";
+ 
+     assert(parse(future, &p) != PW_OK);

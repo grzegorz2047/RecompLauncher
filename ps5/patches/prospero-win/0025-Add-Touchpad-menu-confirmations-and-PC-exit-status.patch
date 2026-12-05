@@ -1,0 +1,662 @@
+From 146c5dd9922b8dc64418d5eaef1c77989f5844da Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 19:29:38 +0100
+Subject: [PATCH] Add Touchpad menu confirmations and PC exit status
+
+---
+ native/wine64_main.c      |  83 ++++++++++++++++-
+ src/pw_game_menu.c        | 131 ++++++++++++++++-----------
+ src/pw_game_menu.h        |   1 +
+ src/pw_spinner.c          | 181 ++++++++++++++++++++++++++++++++++++++
+ src/pw_spinner.h          |   7 ++
+ tests/test_pw_game_menu.c |  27 ++++++
+ tests/test_pw_spinner.c   |  22 ++++-
+ 7 files changed, 396 insertions(+), 56 deletions(-)
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 5a9ab68..db29e58 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -534,7 +534,7 @@ static void vulkan_frames_resolve(VulkanFrames *vf, const PwPrxDescriptor *ntdll
+  * frames until then are not shown. Half a second passes first, so a game
+  * that is quick to show something never flashes it.
+  */
+-enum { PW_WINE64_SPINNER_DELAY_MS = 500, PW_WINE64_SPINNER_STEP_MS = 83,
++enum { PW_WINE64_SPINNER_DELAY_MS = 150, PW_WINE64_SPINNER_STEP_MS = 83,
+        PW_WINE64_PRESENTING_MS = 1000 };
+ typedef struct Loading {
+     int content;               /* the game has shown something */
+@@ -542,6 +542,9 @@ typedef struct Loading {
+     uint32_t step;
+     uint64_t next_ns;
+     uint64_t presenting_since;  /* the Vulkan driver busy without a pause, or 0 */
++    char title[96];
++    char detail[96];
++    char hint[96];
+ } Loading;
+ 
+ /* The game has shown something: no more spinner. */
+@@ -568,8 +571,8 @@ static const PwPresentFrame *loading_frame(Loading *loading, uint64_t now, uint6
+         }
+         loading->pixels = pixels;
+     }
+-    pw_spinner_draw(loading->pixels, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH,
+-                    loading->step++);
++    pw_spinner_draw_card(loading->pixels, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH,
++                         loading->step++, loading->title, loading->detail, loading->hint);
+     loading->next_ns = now + PW_WINE64_SPINNER_STEP_MS * 1000000ull;
+     *frame = (PwPresentFrame){ (const uint8_t *)loading->pixels, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT,
+                                PW_SPINNER_WIDTH * 4, PW_PRESENT_BGRX8 };
+@@ -883,6 +886,38 @@ static const PwWineApp *find_catalog_app(const char *id)
+     return NULL;
+ }
+ 
++static uint64_t process_started_ns = 0;
++static int intentional_exit = 0;
++
++static void trinityxsx_clear_active_launch(const char *root)
++{
++    char path[256];
++    if (!root || !root[0]) return;
++    snprintf(path, sizeof(path), "%s/active_launch.txt", root);
++    (void)unlink(path);
++    snprintf(path, sizeof(path), "%s/last_exit.txt", root);
++    (void)unlink(path);
++}
++
++static void trinityxsx_record_pc_quick_exit(const char *root, const char *name, uint64_t elapsed_s)
++{
++    char path[256], body[512];
++    if (!root || !root[0]) return;
++    snprintf(path, sizeof(path), "%s/active_launch.txt", root);
++    (void)unlink(path);
++    snprintf(path, sizeof(path), "%s/last_exit.txt", root);
++    int n = snprintf(body, sizeof(body),
++                     "game=%s\nidentity=\nkind=pc\nreason=quick-exit\ncode=0\nduration_s=%llu\ndetail=\n",
++                     (name && name[0]) ? name : "PC Game", (unsigned long long)elapsed_s);
++    if (n <= 0) return;
++    if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
++    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0666);
++    if (fd >= 0) {
++        (void)write(fd, body, (size_t)n);
++        close(fd);
++    }
++}
++
+ /* Wine ends the process with exit() when its last program ends: check for a
+  * TrinityXSX PC/GOG game handoff first, or return to TrinityXSX library when a
+  * launched PC game exits cleanly. */
+@@ -924,6 +959,15 @@ static void on_exit_report(void)
+         }
+     } else if (launch.app && launch.app->id &&
+                strcmp(launch.app->id, "trinityxsx-library") != 0) {
++        if (library_root && !intentional_exit) {
++            uint64_t elapsed_s = process_started_ns ? (now_ns() - process_started_ns) / 1000000000ull : 0u;
++            if (elapsed_s < 10u) {
++                const char *title = (launch.app->name && launch.app->name[0]) ? launch.app->name : launch.app->id;
++                trinityxsx_record_pc_quick_exit(library_root, title, elapsed_s);
++            } else {
++                trinityxsx_clear_active_launch(library_root);
++            }
++        }
+         const PwWineApp *lib_app = find_catalog_app("trinityxsx-library");
+         if (lib_app) {
+             restart_title(lib_app, launch.cycle + 1u, "pc-game-exit-to-library");
+@@ -2025,6 +2069,7 @@ int main(int argc, char **argv)
+     PwPadPs5Ops pad_ops;
+     int status, video_status = PW_ERR_STATE, pad_status = PW_ERR_STATE, hid_status = PW_ERR_STATE;
+     uint64_t close_requested = 0, combo_ticks = 0, started = now_ns();
++    process_started_ns = started;
+ 
+     ps5log_config_defaults(&log_config);
+     if (ps5log_load_config(ps5log_default_conf_paths, ps5log_default_conf_path_count,
+@@ -2322,6 +2367,27 @@ int main(int argc, char **argv)
+                 game_menu.remote_session = remote_input.session_state;
+             }
+         }
++        {
++            int is_library_app = launch.app && launch.app->id &&
++                                 strcmp(launch.app->id, "trinityxsx-library") == 0;
++            if (is_library_app) {
++                snprintf(loading.title, sizeof(loading.title), "TRINITYXSX");
++                snprintf(loading.detail, sizeof(loading.detail), "LOADING GAME LIBRARY...");
++                snprintf(loading.hint, sizeof(loading.hint), "XBOX SERIES + PC/GOG LAUNCHER");
++            } else {
++                const char *app_name = (launch.app && launch.app->name && launch.app->name[0])
++                    ? launch.app->name : "LAUNCHING GAME";
++                const char *arch = (game && game->app.architecture == PW_APP_ARCH_PE64) ? "PC 64-BIT" : "PC 32-BIT";
++                const char *gfx = !game ? "DXVK"
++                    : game->app.graphics == PW_APP_GRAPHICS_ZINK ? "OPENGL (ZINK)"
++                    : game->app.graphics == PW_APP_GRAPHICS_GDI ? "GDI" : "DXVK";
++                const char *ctrl = live_mouse_kb ? "MOUSE + KEYBOARD" : "GAMEPAD (XINPUT)";
++                snprintf(loading.title, sizeof(loading.title), "%s", app_name);
++                snprintf(loading.detail, sizeof(loading.detail), "%s  -  %s  -  %s", arch, gfx, ctrl);
++                snprintf(loading.hint, sizeof(loading.hint),
++                         "TOUCHPAD (RIGHT) / L3+R3: QUICK MENU  -  F9: PC MENU");
++            }
++        }
+         {
+             uint8_t *storage = mmap(NULL, 2u * PW_WINE64_MAX_FRAME, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANON, -1, 0);
+@@ -2573,6 +2639,7 @@ int main(int argc, char **argv)
+         static int menu_drawn_open = 0;
+         static int menu_drawn_cursor = -1;
+         static uint32_t menu_drawn_lines = 0;
++        static int menu_drawn_confirm = 0;
+         static char menu_telemetry[128] = "";
+         static char menu_notice[128] = "";
+         const PwPadPs5 *seen = &pad;
+@@ -2644,6 +2711,7 @@ int main(int argc, char **argv)
+                 if (was_open && !game_menu.open) {
+                     menu_drawn_open = 0;
+                     menu_drawn_cursor = -1;
++                    menu_drawn_confirm = 0;
+                     menu_notice[0] = '\0';
+                     shown_sequence = 0; /* force GDI library repaint on resume */
+                 }
+@@ -2695,6 +2763,7 @@ int main(int argc, char **argv)
+                     PS5LOG_LOG("PW_WINE64 menu action=dump-diag");
+                     menu_drawn_open = 0; /* redraw menu with notice banner */
+                 } else if (view.action == PW_GAME_MENU_ACTION_RESTART_GAME) {
++                    intentional_exit = 1;
+                     if (!launch.app || !launch.app->id || strcmp(launch.app->id, "trinityxsx-library") == 0) {
+                         char flag_path[256];
+                         snprintf(flag_path, sizeof(flag_path), "%s/restart_game.flag", PW_WINE64_ROOT_DATA);
+@@ -2711,12 +2780,16 @@ int main(int argc, char **argv)
+                 } else if (view.action == PW_GAME_MENU_ACTION_KEYBOARD && osk_status == PW_OK) {
+                     pw_osk_open(&osk);
+                 } else if (view.action == PW_GAME_MENU_ACTION_LIBRARY) {
++                    intentional_exit = 1;
++                    trinityxsx_clear_active_launch(PW_WINE64_ROOT_DATA);
+                     const PwWineApp *lib_app = find_catalog_app("trinityxsx-library");
+                     PS5LOG_LOG("PW_WINE64 menu action=library");
+                     if (rumble) (void)pw_pad_ps5_vibrate(&pad, 0, 0);
+                     restart_title(lib_app ? lib_app : launch.app, launch.cycle + 1u, "menu-library");
+                     break;
+                 } else if (view.action == PW_GAME_MENU_ACTION_EXIT) {
++                    intentional_exit = 1;
++                    trinityxsx_clear_active_launch(PW_WINE64_ROOT_DATA);
+                     PS5LOG_LOG("PW_WINE64 menu action=exit");
+                     if (rumble) (void)pw_pad_ps5_vibrate(&pad, 0, 0);
+                     leave_to_home("menu-exit");
+@@ -2874,7 +2947,8 @@ int main(int argc, char **argv)
+         uint8_t toast_op = toast_current_opacity(now);
+         if (game_menu.open && frame_shown) {
+             if (!menu_drawn_open || menu_drawn_cursor != game_menu.cursor ||
+-                menu_drawn_lines != menu_snapshot.lines) {
++                menu_drawn_lines != menu_snapshot.lines ||
++                menu_drawn_confirm != game_menu.pending_confirm) {
+                 const PwPresentTarget menu_target = {
+                     frame_shown, PW_LAUNCHER_RENDER_WIDTH, PW_LAUNCHER_RENDER_HEIGHT,
+                     PW_LAUNCHER_RENDER_WIDTH * 4u, PW_WINE64_MAX_FRAME
+@@ -2889,6 +2963,7 @@ int main(int argc, char **argv)
+                             menu_drawn_open = 1;
+                             menu_drawn_cursor = game_menu.cursor;
+                             menu_drawn_lines = menu_snapshot.lines;
++                            menu_drawn_confirm = game_menu.pending_confirm;
+                             presented = 1;
+                         }
+                     } else if (__atomic_load_n(&display_closed, __ATOMIC_ACQUIRE)) {
+diff --git a/src/pw_game_menu.c b/src/pw_game_menu.c
+index dc28b3b..2bbb5d9 100644
+--- a/src/pw_game_menu.c
++++ b/src/pw_game_menu.c
+@@ -39,6 +39,11 @@ static int next_remote_mode(int mode)
+     }
+ }
+ 
++static int needs_confirm(int action)
++{
++    return action == ACTION_RESTART_GAME || action == ACTION_LIBRARY || action == ACTION_EXIT;
++}
++
+ static int build_lines(const PwGameMenu *menu, MenuLine *out)
+ {
+     int n = 0;
+@@ -60,13 +65,23 @@ static int build_lines(const PwGameMenu *menu, MenuLine *out)
+     if (menu->remote_toggle) {
+         out[n++] = (MenuLine){ remote_line_text(menu->remote_mode), ACTION_CYCLE_REMOTE };
+     }
+-    out[n++] = (MenuLine){ "RESTART GAME", ACTION_RESTART_GAME };
++    out[n++] = (MenuLine){
++        menu->pending_confirm == ACTION_RESTART_GAME ? "CONFIRM RESTART GAME? (PRESS X)" : "RESTART GAME",
++        ACTION_RESTART_GAME
++    };
+     out[n++] = (MenuLine){ "SAVE DIAGNOSTIC DUMP", ACTION_DUMP_DIAG };
+-    out[n++] = (MenuLine){ "RETURN TO TRINITYXSX LIBRARY", ACTION_LIBRARY };
++    out[n++] = (MenuLine){
++        menu->pending_confirm == ACTION_LIBRARY ? "CONFIRM RETURN TO LIBRARY? (PRESS X)"
++                                                : "RETURN TO TRINITYXSX LIBRARY",
++        ACTION_LIBRARY
++    };
+     if (menu->keyboard) {
+         out[n++] = (MenuLine){ "ON-SCREEN KEYBOARD", ACTION_KEYBOARD };
+     }
+-    out[n++] = (MenuLine){ "EXIT TO PS5 HOME", ACTION_EXIT };
++    out[n++] = (MenuLine){
++        menu->pending_confirm == ACTION_EXIT ? "CONFIRM EXIT TO PS5 HOME? (PRESS X)" : "EXIT TO PS5 HOME",
++        ACTION_EXIT
++    };
+     return n;
+ }
+ 
+@@ -117,62 +132,76 @@ int pw_game_menu_tick(PwGameMenu *menu, uint32_t held, uint32_t pressed, uint32_
+     if (!menu->open) {
+         if (toggle) {
+             menu->open = 1;
++            menu->pending_confirm = 0;
+             menu->cursor = move(lines, count, -1, 1);
+         }
+     } else if (toggle || (pressed & PW_GAME_MENU_CIRCLE)) {
+         menu->open = 0;
++        menu->pending_confirm = 0;
+     } else {
+-        if (pressed & PW_GAME_MENU_UP) menu->cursor = move(lines, count, menu->cursor, -1);
+-        if (pressed & PW_GAME_MENU_DOWN) menu->cursor = move(lines, count, menu->cursor, 1);
++        if (pressed & PW_GAME_MENU_UP) {
++            menu->cursor = move(lines, count, menu->cursor, -1);
++            menu->pending_confirm = 0;
++        }
++        if (pressed & PW_GAME_MENU_DOWN) {
++            menu->cursor = move(lines, count, menu->cursor, 1);
++            menu->pending_confirm = 0;
++        }
+         if ((pressed & PW_GAME_MENU_CROSS) && selectable(lines, count, menu->cursor)) {
+-            switch (lines[menu->cursor].action) {
+-            case ACTION_TOGGLE_INPUT:
+-                if (menu->pc_hide_pad) {
+-                    menu->pc_hide_pad = 0;
+-                } else {
+-                    menu->input_mouse_kb = !menu->input_mouse_kb;
++            int act = lines[menu->cursor].action;
++            if (needs_confirm(act) && menu->pending_confirm != act) {
++                menu->pending_confirm = act;
++            } else {
++                menu->pending_confirm = 0;
++                switch (act) {
++                case ACTION_TOGGLE_INPUT:
++                    if (menu->pc_hide_pad) {
++                        menu->pc_hide_pad = 0;
++                    } else {
++                        menu->input_mouse_kb = !menu->input_mouse_kb;
++                    }
++                    view->action = PW_GAME_MENU_ACTION_TOGGLE_INPUT;
++                    menu->open = 0;
++                    break;
++                case ACTION_TOGGLE_PC_PAD:
++                    menu->pc_hide_pad = !menu->pc_hide_pad;
++                    view->action = PW_GAME_MENU_ACTION_TOGGLE_PC_PAD;
++                    menu->open = 0;
++                    break;
++                case ACTION_CYCLE_REMOTE: {
++                    int had_session = menu->input_toggle && (menu->remote_session > 0 || menu->pc_hide_pad);
++                    menu->remote_mode = next_remote_mode(menu->remote_mode);
++                    if (menu->remote_mode == 0) {
++                        menu->pc_hide_pad = 0;
++                        menu->remote_session = 0;
++                        if (had_session && menu->cursor > 0) menu->cursor--;
++                    }
++                    view->action = PW_GAME_MENU_ACTION_CYCLE_REMOTE;
++                    break;
+                 }
+-                view->action = PW_GAME_MENU_ACTION_TOGGLE_INPUT;
+-                menu->open = 0;
+-                break;
+-            case ACTION_TOGGLE_PC_PAD:
+-                menu->pc_hide_pad = !menu->pc_hide_pad;
+-                view->action = PW_GAME_MENU_ACTION_TOGGLE_PC_PAD;
+-                menu->open = 0;
+-                break;
+-            case ACTION_CYCLE_REMOTE: {
+-                int had_session = menu->input_toggle && (menu->remote_session > 0 || menu->pc_hide_pad);
+-                menu->remote_mode = next_remote_mode(menu->remote_mode);
+-                if (menu->remote_mode == 0) {
+-                    menu->pc_hide_pad = 0;
+-                    menu->remote_session = 0;
+-                    if (had_session && menu->cursor > 0) menu->cursor--;
++                case ACTION_RESTART_GAME:
++                    view->action = PW_GAME_MENU_ACTION_RESTART_GAME;
++                    menu->open = 0;
++                    break;
++                case ACTION_DUMP_DIAG:
++                    view->action = PW_GAME_MENU_ACTION_DUMP_DIAG;
++                    break;
++                case ACTION_KEYBOARD:
++                    view->action = PW_GAME_MENU_ACTION_KEYBOARD;
++                    menu->open = 0;
++                    break;
++                case ACTION_LIBRARY:
++                    view->action = PW_GAME_MENU_ACTION_LIBRARY;
++                    menu->open = 0;
++                    break;
++                case ACTION_EXIT:
++                    view->action = PW_GAME_MENU_ACTION_EXIT;
++                    menu->open = 0;
++                    break;
++                default:
++                    menu->open = 0;
++                    break;
+                 }
+-                view->action = PW_GAME_MENU_ACTION_CYCLE_REMOTE;
+-                break;
+-            }
+-            case ACTION_RESTART_GAME:
+-                view->action = PW_GAME_MENU_ACTION_RESTART_GAME;
+-                menu->open = 0;
+-                break;
+-            case ACTION_DUMP_DIAG:
+-                view->action = PW_GAME_MENU_ACTION_DUMP_DIAG;
+-                break;
+-            case ACTION_KEYBOARD:
+-                view->action = PW_GAME_MENU_ACTION_KEYBOARD;
+-                menu->open = 0;
+-                break;
+-            case ACTION_LIBRARY:
+-                view->action = PW_GAME_MENU_ACTION_LIBRARY;
+-                menu->open = 0;
+-                break;
+-            case ACTION_EXIT:
+-                view->action = PW_GAME_MENU_ACTION_EXIT;
+-                menu->open = 0;
+-                break;
+-            default:
+-                menu->open = 0;
+-                break;
+             }
+         }
+     }
+diff --git a/src/pw_game_menu.h b/src/pw_game_menu.h
+index 86dc967..a7ed9a5 100644
+--- a/src/pw_game_menu.h
++++ b/src/pw_game_menu.h
+@@ -17,6 +17,7 @@ typedef struct PwGameMenu {
+     int remote_mode;        /* 0: off, 1: sender, 2: browser, 3: both */
+     int remote_session;     /* 0: idle, 1: connected, 2: capturing */
+     int pc_hide_pad;        /* 1: XInput hidden for the active PC session */
++    int pending_confirm;    /* non-zero action awaiting a second Cross press */
+     uint32_t withheld;      /* buttons the game must not see yet */
+     uint32_t game_held;     /* what the game saw held last tick */
+ } PwGameMenu;
+diff --git a/src/pw_spinner.c b/src/pw_spinner.c
+index b30dea2..91f3513 100644
+--- a/src/pw_spinner.c
++++ b/src/pw_spinner.c
+@@ -36,6 +36,187 @@ void pw_spinner_draw(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t
+     }
+ }
+ 
++typedef struct SpinnerGlyph { char c; uint8_t rows[7]; } SpinnerGlyph;
++
++static const SpinnerGlyph card_glyphs[] = {
++    {' ',{0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
++    {'!',{0x04,0x04,0x04,0x04,0x04,0x00,0x04}},
++    {'\'',{0x04,0x04,0x08,0x00,0x00,0x00,0x00}},
++    {'(',{0x02,0x04,0x08,0x08,0x08,0x04,0x02}},
++    {')',{0x08,0x04,0x02,0x02,0x02,0x04,0x08}},
++    {'+',{0x00,0x04,0x04,0x1f,0x04,0x04,0x00}},
++    {',',{0x00,0x00,0x00,0x00,0x0c,0x04,0x08}},
++    {'-',{0x00,0x00,0x00,0x1f,0x00,0x00,0x00}},
++    {'.',{0x00,0x00,0x00,0x00,0x00,0x0c,0x0c}},
++    {'/',{0x00,0x01,0x02,0x04,0x08,0x10,0x00}},
++    {'0',{0x0e,0x11,0x13,0x15,0x19,0x11,0x0e}},
++    {'1',{0x04,0x0c,0x04,0x04,0x04,0x04,0x0e}},
++    {'2',{0x0e,0x11,0x01,0x02,0x04,0x08,0x1f}},
++    {'3',{0x1f,0x02,0x04,0x02,0x01,0x11,0x0e}},
++    {'4',{0x02,0x06,0x0a,0x12,0x1f,0x02,0x02}},
++    {'5',{0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e}},
++    {'6',{0x06,0x08,0x10,0x1e,0x11,0x11,0x0e}},
++    {'7',{0x1f,0x01,0x02,0x04,0x08,0x08,0x08}},
++    {'8',{0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e}},
++    {'9',{0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c}},
++    {':',{0x00,0x0c,0x0c,0x00,0x0c,0x0c,0x00}},
++    {'[',{0x0e,0x08,0x08,0x08,0x08,0x08,0x0e}},
++    {']',{0x0e,0x02,0x02,0x02,0x02,0x02,0x0e}},
++    {'A',{0x0e,0x11,0x11,0x1f,0x11,0x11,0x11}},
++    {'B',{0x1e,0x11,0x11,0x1e,0x11,0x11,0x1e}},
++    {'C',{0x0e,0x11,0x10,0x10,0x10,0x11,0x0e}},
++    {'D',{0x1e,0x11,0x11,0x11,0x11,0x11,0x1e}},
++    {'E',{0x1f,0x10,0x10,0x1e,0x10,0x10,0x1f}},
++    {'F',{0x1f,0x10,0x10,0x1e,0x10,0x10,0x10}},
++    {'G',{0x0e,0x11,0x10,0x17,0x11,0x11,0x0f}},
++    {'H',{0x11,0x11,0x11,0x1f,0x11,0x11,0x11}},
++    {'I',{0x0e,0x04,0x04,0x04,0x04,0x04,0x0e}},
++    {'J',{0x07,0x02,0x02,0x02,0x02,0x12,0x0c}},
++    {'K',{0x11,0x12,0x14,0x18,0x14,0x12,0x11}},
++    {'L',{0x10,0x10,0x10,0x10,0x10,0x10,0x1f}},
++    {'M',{0x11,0x1b,0x15,0x15,0x11,0x11,0x11}},
++    {'N',{0x11,0x11,0x19,0x15,0x13,0x11,0x11}},
++    {'O',{0x0e,0x11,0x11,0x11,0x11,0x11,0x0e}},
++    {'P',{0x1e,0x11,0x11,0x1e,0x10,0x10,0x10}},
++    {'Q',{0x0e,0x11,0x11,0x11,0x15,0x12,0x0d}},
++    {'R',{0x1e,0x11,0x11,0x1e,0x14,0x12,0x11}},
++    {'S',{0x0f,0x10,0x10,0x0e,0x01,0x01,0x1e}},
++    {'T',{0x1f,0x04,0x04,0x04,0x04,0x04,0x04}},
++    {'U',{0x11,0x11,0x11,0x11,0x11,0x11,0x0e}},
++    {'V',{0x11,0x11,0x11,0x11,0x11,0x0a,0x04}},
++    {'W',{0x11,0x11,0x11,0x15,0x15,0x15,0x0a}},
++    {'X',{0x11,0x11,0x0a,0x04,0x0a,0x11,0x11}},
++    {'Y',{0x11,0x11,0x0a,0x04,0x04,0x04,0x04}},
++    {'Z',{0x1f,0x01,0x02,0x04,0x08,0x10,0x1f}},
++    {'_',{0x00,0x00,0x00,0x00,0x00,0x00,0x1f}},
++};
++
++static const SpinnerGlyph *card_glyph_for(char ch)
++{
++    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
++    for (size_t i = 0; i < sizeof(card_glyphs) / sizeof(card_glyphs[0]); i++)
++        if (card_glyphs[i].c == ch) return &card_glyphs[i];
++    return &card_glyphs[0]; /* space for unsupported chars */
++}
++
++static void card_fill_rect(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t stride,
++                           int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color)
++{
++    int32_t x0 = x < 0 ? 0 : x;
++    int32_t y0 = y < 0 ? 0 : y;
++    int32_t x1 = x + w > (int32_t)width ? (int32_t)width : x + w;
++    int32_t y1 = y + h > (int32_t)height ? (int32_t)height : y + h;
++    for (int32_t py = y0; py < y1; py++) {
++        uint32_t *row = pixels + (size_t)py * stride;
++        for (int32_t px = x0; px < x1; px++) row[px] = color;
++    }
++}
++
++static void card_draw_centered(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t stride,
++                               int32_t cy_top, int32_t max_w, int32_t scale, uint32_t color,
++                               const char *text)
++{
++    if (!text || !text[0] || scale <= 0 || max_w <= 0) return;
++    int32_t step_x = 6 * scale;
++    size_t max_chars = (size_t)(max_w / step_x);
++    if (max_chars == 0) return;
++    size_t len = strlen(text);
++    int truncated = 0;
++    if (len > max_chars) {
++        len = max_chars;
++        truncated = max_chars >= 4;
++    }
++    int32_t total_w = (int32_t)len * step_x - scale;
++    int32_t start_x = ((int32_t)width - total_w) / 2;
++
++    for (size_t idx = 0; idx < len; idx++) {
++        char ch = (truncated && idx >= len - 3) ? '.' : text[idx];
++        const SpinnerGlyph *g = card_glyph_for(ch);
++        int32_t gx = start_x + (int32_t)idx * step_x;
++        for (int32_t row = 0; row < 7; row++) {
++            uint8_t bits = g->rows[row];
++            for (int32_t col = 0; col < 5; col++) {
++                if (bits & (1u << (4 - col))) {
++                    card_fill_rect(pixels, width, height, stride,
++                                   gx + col * scale, cy_top + row * scale, scale, scale, color);
++                }
++            }
++        }
++    }
++}
++
++static uint32_t card_lerp(uint32_t a, uint32_t b, uint32_t num, uint32_t den)
++{
++    uint32_t r0 = (a >> 16) & 0xffu, g0 = (a >> 8) & 0xffu, b0 = a & 0xffu;
++    uint32_t r1 = (b >> 16) & 0xffu, g1 = (b >> 8) & 0xffu, b1 = b & 0xffu;
++    uint32_t r = (r0 * (den - num) + r1 * num) / den;
++    uint32_t g = (g0 * (den - num) + g1 * num) / den;
++    uint32_t bl = (b0 * (den - num) + b1 * num) / den;
++    return (r << 16) | (g << 8) | bl;
++}
++
++void pw_spinner_draw_card(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t stride,
++                          uint32_t step, const char *title, const char *detail, const char *hint)
++{
++    const uint32_t bg = 0x000e171du;       /* TrinityXSX slate-teal background */
++    const uint32_t panel = 0x0018252cu;    /* elevated card surface */
++    const uint32_t border = 0x00263b46u;   /* subtle card rim */
++    const uint32_t mint = 0x0085e6bdu;     /* primary accent */
++    const uint32_t mint_dim = 0x002a4b47u; /* trailing spinner dot */
++    const uint32_t snow = 0x00eef7f8u;     /* headline */
++    const uint32_t muted = 0x009cb7c1u;    /* footer hint */
++
++    if (!pixels || !width || !height || stride < width) return;
++    card_fill_rect(pixels, width, height, stride, 0, 0, (int32_t)width, (int32_t)height, bg);
++
++    int32_t card_w = (int32_t)((width * 74u) / 100u);
++    int32_t card_h = (int32_t)((height * 58u) / 100u);
++    int32_t card_x = ((int32_t)width - card_w) / 2;
++    int32_t card_y = ((int32_t)height - card_h) / 2;
++    int32_t accent_h = (int32_t)(height / 135u);
++    if (accent_h < 3) accent_h = 3;
++
++    card_fill_rect(pixels, width, height, stride, card_x - 1, card_y - 1, card_w + 2, card_h + 2, border);
++    card_fill_rect(pixels, width, height, stride, card_x, card_y, card_w, card_h, panel);
++    card_fill_rect(pixels, width, height, stride, card_x, card_y, card_w, accent_h, mint);
++
++    /* Animated mint spinner ring in the upper third of the card. */
++    const double ring = height / 17.0;
++    const double dot = height / 105.0;
++    const double cx = width / 2.0;
++    const double cy = (double)card_y + (double)card_h * 0.30;
++    for (uint32_t i = 0; i < PW_SPINNER_DOTS; i++) {
++        const uint32_t age = (step % PW_SPINNER_DOTS + PW_SPINNER_DOTS - i) % PW_SPINNER_DOTS;
++        const uint32_t weight = age >= 10u ? 0u : (10u - age);
++        const uint32_t color = card_lerp(mint_dim, mint, weight, 10u);
++        const double x0 = cx + ring * ring_x[i], y0 = cy + ring * ring_y[i];
++        const int32_t top = (int32_t)(y0 - dot - 1), bottom = (int32_t)(y0 + dot + 1);
++        const int32_t left = (int32_t)(x0 - dot - 1), right = (int32_t)(x0 + dot + 1);
++        for (int32_t y = top < 0 ? 0 : top; y <= bottom && y < (int32_t)height; y++)
++            for (int32_t x = left < 0 ? 0 : left; x <= right && x < (int32_t)width; x++) {
++                const double dx = x + 0.5 - x0, dy = y + 0.5 - y0;
++                if (dx * dx + dy * dy <= dot * dot)
++                    pixels[(size_t)y * stride + (uint32_t)x] = color;
++            }
++    }
++
++    int32_t inner_w = card_w - (int32_t)(width / 16u);
++    int32_t title_scale = (int32_t)(height / 180u);
++    if (title_scale < 2) title_scale = 2;
++    int32_t sub_scale = (int32_t)(height / 270u);
++    if (sub_scale < 1) sub_scale = 1;
++
++    card_draw_centered(pixels, width, height, stride,
++                       card_y + (card_h * 52) / 100, inner_w, title_scale, snow,
++                       (title && title[0]) ? title : "TRINITYXSX");
++    card_draw_centered(pixels, width, height, stride,
++                       card_y + (card_h * 68) / 100, inner_w, sub_scale, mint,
++                       detail);
++    card_draw_centered(pixels, width, height, stride,
++                       card_y + (card_h * 84) / 100, inner_w, sub_scale, muted,
++                       hint);
++}
++
+ int pw_spinner_frame_blank(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride_bytes)
+ {
+     enum { COLUMNS = 32, ROWS = 18, LIMIT = 24, LIT = 8 };
+diff --git a/src/pw_spinner.h b/src/pw_spinner.h
+index 0c9fb7c..b31204f 100644
+--- a/src/pw_spinner.h
++++ b/src/pw_spinner.h
+@@ -16,6 +16,13 @@ enum { PW_SPINNER_WIDTH = 960, PW_SPINNER_HEIGHT = 540, PW_SPINNER_DOTS = 12 };
+  * B,G,R,X image of width x height, stride pixels a row. */
+ void pw_spinner_draw(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t step);
+ 
++/* Branded TrinityXSX loading card (dark slate-teal background, elevated card
++ * with mint top accent, animated mint spinner ring, centered game title, mode
++ * detail line, and Quick Menu hint). Keeps showing seamlessly while Wine/DXVK
++ * initialize the game until its first non-blank frame. */
++void pw_spinner_draw_card(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t stride,
++                          uint32_t step, const char *title, const char *detail, const char *hint);
++
+ /* 1 when a B,G,R,X frame shows nothing: fewer than 8 of the points of a
+  * 32 x 18 grid over it are more than 24 from black in any channel, so a
+  * cursor or a stray pixel on black is still nothing. */
+diff --git a/tests/test_pw_game_menu.c b/tests/test_pw_game_menu.c
+index a189f37..3616c9f 100644
+--- a/tests/test_pw_game_menu.c
++++ b/tests/test_pw_game_menu.c
+@@ -130,6 +130,33 @@ int main(void)
+     assert(menu.remote_mode == 0 && menu.remote_session == 0 && menu.pc_hide_pad == 0);
+     assert(shown.lines == 8 && shown.selected == 2 && strstr(shown.line[2], "PC INPUT: OFF") != NULL);
+ 
++    /* Destructive session actions (RESTART / LIBRARY / EXIT) require a second Cross press. */
++    memset(&menu, 0, sizeof(menu));
++    held = 0;
++    assert(tick(TOUCHPAD) && shown.open && shown.lines == 5);
++    /* Line 1: RESTART GAME -> first Cross arms confirmation, cursor move cancels it. */
++    assert(tick(0) && tick(DOWN) && shown.selected == 1 && !strcmp(shown.line[1], "RESTART GAME"));
++    assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_NONE);
++    assert(strstr(shown.line[1], "CONFIRM RESTART GAME") != NULL);
++    assert(tick(0) && tick(DOWN) && shown.selected == 2 && !strcmp(shown.line[1], "RESTART GAME"));
++    /* Line 2: SAVE DIAGNOSTIC DUMP executes immediately on first Cross (non-destructive). */
++    assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_DUMP_DIAG);
++    /* Line 3: RETURN TO LIBRARY -> first Cross arms, second Cross executes and closes. */
++    assert(tick(0) && tick(DOWN) && shown.selected == 3);
++    assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_NONE);
++    assert(strstr(shown.line[3], "CONFIRM RETURN TO LIBRARY") != NULL);
++    assert(tick(0) && !tick(CROSS) && !menu.open && view.action == PW_GAME_MENU_ACTION_LIBRARY);
++    /* Line 4: EXIT TO PS5 HOME -> first Cross arms, Circle cancels, reopen shows clean text, double Cross exits. */
++    assert(!tick(0) && tick(TOUCHPAD) && shown.open);
++    assert(tick(0) && tick(UP) && shown.selected == 4 && !strcmp(shown.line[4], "EXIT TO PS5 HOME"));
++    assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_NONE);
++    assert(strstr(shown.line[4], "CONFIRM EXIT TO PS5 HOME") != NULL);
++    assert(tick(0) && !tick(CIRCLE) && !menu.open && view.action == PW_GAME_MENU_ACTION_NONE);
++    assert(!tick(0) && tick(TOUCHPAD) && shown.open && !strcmp(shown.line[4], "EXIT TO PS5 HOME"));
++    assert(tick(0) && tick(UP) && shown.selected == 4);
++    assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_NONE);
++    assert(tick(0) && !tick(CROSS) && !menu.open && view.action == PW_GAME_MENU_ACTION_EXIT);
++
+     /* Two-finger touchpad click is reserved for the on-screen keyboard. */
+     memset(&menu, 0, sizeof(menu));
+     assert(!pw_game_menu_tick(&menu, TOUCHPAD, TOUCHPAD, 0, 1, &shown, &view));
+diff --git a/tests/test_pw_spinner.c b/tests/test_pw_spinner.c
+index a19bdb1..a136d40 100644
+--- a/tests/test_pw_spinner.c
++++ b/tests/test_pw_spinner.c
+@@ -56,6 +56,26 @@ int main(void)
+         image[(PW_SPINNER_HEIGHT / 36) * PW_SPINNER_WIDTH + (2 * c + 1) * PW_SPINNER_WIDTH / 64] = 0x00400000u;
+     assert(!pw_spinner_frame_blank((const uint8_t *)image, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH * 4));
+     assert(pw_spinner_frame_blank(NULL, 1, 1, 4));
+-    puts("loading spinner passed: ring of dots, the bright one moves and wraps, blank frames told from content");
++
++    /* Branded TrinityXSX loading card: slate-teal background, elevated card,
++     * mint top accent, animated spinner ring, and rendered text pixels. */
++    memset(image, 0, sizeof(image));
++    pw_spinner_draw_card(image, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH, 0,
++                         "The Witcher 2", "PC 32-BIT - DXVK - GAMEPAD",
++                         "TOUCHPAD (RIGHT) / L3+R3: QUICK MENU");
++    assert(image[0] == 0x000e171du);
++    assert(!pw_spinner_frame_blank((const uint8_t *)image, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT,
++                                   PW_SPINNER_WIDTH * 4));
++    uint32_t step0_hash = 0, step3_hash = 0;
++    for (size_t i = 0; i < sizeof(image) / 4; i++) step0_hash = step0_hash * 33u ^ image[i];
++    pw_spinner_draw_card(image, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH, 3,
++                         "The Witcher 2", "PC 32-BIT - DXVK - GAMEPAD",
++                         "TOUCHPAD (RIGHT) / L3+R3: QUICK MENU");
++    for (size_t i = 0; i < sizeof(image) / 4; i++) step3_hash = step3_hash * 33u ^ image[i];
++    assert(step0_hash != step3_hash);
++    /* Handles NULL/empty strings safely. */
++    pw_spinner_draw_card(image, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH, 1, NULL, NULL, NULL);
++    assert(image[0] == 0x000e171du);
++    puts("loading spinner passed: ring of dots, the bright one moves and wraps, branded loading card, blank frames told from content");
+     return 0;
+ }
+-- 
+2.48.1.windows.1
+

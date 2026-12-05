@@ -1,0 +1,149 @@
+From 410b3961f2cea7b067e3c773ac3fc0b2d2eb7ea3 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:47:55 +0100
+Subject: [PATCH] Finish an interrupted first-time setup once Lapy has elevated
+ the runner
+
+eboot.bin copies the seed to /data/homebrew/PPSA83601 as the sandbox
+user. Where the system owns that folder or files in it (a ProsperoStore
+install extracts there; an FTP upload or an older version can leave UID 0
+files) the copy is refused with EPERM part-way, and since a half-copied
+prefix is never copied again, every later start ended with
+library-incomplete and the home screen.
+
+eboot.bin now hands such a start over to the runner. Once elevated, the
+runner copies whatever the seed's prefix/ and profiles/ have that the
+storage lacks, keeping every existing file (saves, settings), leaves
+runtime-stamp.txt to the runtime sync, gives the folders mode 0777 so the
+sandbox user may write there on later starts, and marks the prefix
+complete (prefix/.trinityxsx-seed-complete) so the walk runs once. A copy
+that still fails says why in TRINITYXSX-PROBLEM.txt.
+---
+ native/wine64_main.c | 104 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 104 insertions(+)
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index fadac7a..b6b64e1 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -1128,6 +1128,109 @@ static int trinityxsx_copy_xcl_tree(const char *src_dir, const char *dst_dir, in
+     return rc;
+ }
+ 
++/* Copy what is missing from src_dir to dst_dir, keeping every file that is already there (the
++ * user's saves and settings). Folders get mode 0777 so that eboot.bin, which runs as the sandbox
++ * user before Lapy, may write in them on later starts. runtime-stamp.txt is left to the runtime
++ * sync, which decides from it whether the XCL binaries are current. */
++static int trinityxsx_fill_missing_tree(const char *src_dir, const char *dst_dir, unsigned *copied)
++{
++    if (mkdir(dst_dir, 0777) != 0 && errno != EEXIST) return -1;
++    (void)chmod(dst_dir, 0777);
++    DIR *dir = opendir(src_dir);
++    if (!dir) return -1;
++    int rc = 0;
++    struct dirent *ent;
++    while ((ent = readdir(dir)) != NULL) {
++        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
++        if (strcmp(ent->d_name, "runtime-stamp.txt") == 0) continue;
++        char from[PATH_MAX], to[PATH_MAX];
++        if (snprintf(from, sizeof(from), "%s/%s", src_dir, ent->d_name) >= (int)sizeof(from) ||
++            snprintf(to, sizeof(to), "%s/%s", dst_dir, ent->d_name) >= (int)sizeof(to)) {
++            errno = ENAMETOOLONG;
++            rc = -1;
++            break;
++        }
++        struct stat st, have;
++        if (lstat(from, &st) != 0) {
++            rc = -1;
++            break;
++        }
++        if (S_ISDIR(st.st_mode)) {
++            if (trinityxsx_fill_missing_tree(from, to, copied) != 0) {
++                rc = -1;
++                break;
++            }
++        } else if (S_ISREG(st.st_mode) && lstat(to, &have) != 0) {
++            if (trinityxsx_copy_file_atomic(from, to) != 0) {
++                int err = errno;
++                PS5LOG_LOG("PW_WINE64 seed_repair copy failed %s errno=%d", to, err);
++                errno = err;
++                rc = -1;
++                break;
++            }
++            ++*copied;
++        }
++    }
++    int err = errno;
++    closedir(dir);
++    errno = err;
++    return rc;
++}
++
++#define TRINITYXSX_SEED_COMPLETE "/prefix/.trinityxsx-seed-complete"
++
++/* Finish a first-time setup that eboot.bin could not: as the sandbox user it may be refused
++ * (EPERM / EACCES on folders or files the system owns, for example after a ProsperoStore install)
++ * or interrupted, and then hands over to the runner instead of going home. Elevated, the runner
++ * copies the missing parts of the seed's prefix/ and profiles/ and marks the prefix complete, so a
++ * later start skips the walk. */
++static void trinityxsx_complete_seed_elevated(const char *root)
++{
++    char marker[PATH_MAX], seed[PATH_MAX], dst[PATH_MAX];
++    if (snprintf(marker, sizeof(marker), "%s" TRINITYXSX_SEED_COMPLETE, root) >= (int)sizeof(marker)) return;
++    struct stat st;
++    if (lstat(marker, &st) == 0) return;
++    const char *seed_root = NULL;
++    for (size_t i = 0; i < sizeof(runtime_roots) / sizeof(runtime_roots[0]); i++) {
++        if (snprintf(seed, sizeof(seed), "%s/data-seed/profiles/profiles.lst", runtime_roots[i]) < (int)sizeof(seed) &&
++            lstat(seed, &st) == 0 && S_ISREG(st.st_mode)) {
++            seed_root = runtime_roots[i];
++            break;
++        }
++    }
++    if (!seed_root) {
++        trinityxsx_startup("seed-repair-elevated", 4, errno);
++        PS5LOG_LOG("PW_WINE64 seed_repair status=seed-unreadable uid=%ld", (long)getuid());
++        return;
++    }
++    (void)chmod(root, 0777);
++    unsigned copied = 0;
++    static const char *const parts[] = { "prefix", "profiles" };
++    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
++        if (snprintf(seed, sizeof(seed), "%s/data-seed/%s", seed_root, parts[i]) >= (int)sizeof(seed) ||
++            snprintf(dst, sizeof(dst), "%s/%s", root, parts[i]) >= (int)sizeof(dst)) {
++            trinityxsx_startup("seed-repair-elevated", 3, ENAMETOOLONG);
++            return;
++        }
++        if (trinityxsx_fill_missing_tree(seed, dst, &copied) != 0) {
++            int err = errno;
++            trinityxsx_startup("seed-repair-elevated", 1, err);
++            PS5LOG_LOG("PW_WINE64 seed_repair status=copy-failed part=%s errno=%d copied=%u", parts[i], err, copied);
++            /* only when the library cannot start without it; a file that does not matter is only logged */
++            char lst[PATH_MAX], exe[PATH_MAX];
++            if (snprintf(lst, sizeof(lst), "%s/profiles/profiles.lst", root) < (int)sizeof(lst) &&
++                snprintf(exe, sizeof(exe), "%s/prefix/drive_c/XCL/xcl-library.exe", root) < (int)sizeof(exe) &&
++                (lstat(lst, &st) != 0 || !S_ISREG(st.st_mode) || lstat(exe, &st) != 0 || !S_ISREG(st.st_mode)))
++                trinityxsx_problem("seed-repair-failed", err);
++            return;
++        }
++    }
++    int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0666);
++    if (fd >= 0) close(fd);
++    trinityxsx_startup("seed-repair-elevated", 0, (int)copied);
++    PS5LOG_LOG("PW_WINE64 seed_repair status=complete copied=%u uid=%ld", copied, (long)getuid());
++}
++
+ /* Refresh prefix/drive_c/XCL runtime binaries after Lapy elevates this process
+  * to UID 0, so files owned by UID 0 (e.g. FTP or prior ProsperoStore installs)
+  * update cleanly without EPERM while preserving saves, profiles, and games.
+@@ -1331,6 +1434,7 @@ static int open_library(void)
+                            mount.helper_completed && !mount.helper_errno ? 10 : mount.helper_errno);
+     }
+     if (status != 0) return -1;
++    if (mount.elevated_after) trinityxsx_complete_seed_elevated(library_root);
+     trinityxsx_sync_runtime_elevated(library_root);
+     status = pw_wine_library_load(&library, library_root);
+     populate_catalog();
+-- 
+2.48.1.windows.1
+

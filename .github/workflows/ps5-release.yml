@@ -1,0 +1,297 @@
+# Build and stage a DRAFT GitHub Release for RecompLauncher PS5 (PPSA83603) from a
+# release/ps5-X.Y.Z branch. Publish the draft manually after testing on PS5 so GitHub
+# creates tag ps5-vX.Y.Z at the exact tested commit.
+name: PS5 Release (draft)
+
+on:
+  push:
+    branches:
+      - 'release/ps5-*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ps5-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Version, metadata & release notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      content_version: ${{ steps.meta.outputs.content_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Host tests (standalone, release guard & shell syntax)
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD/ps5" python3 -m unittest discover -s ps5/standalone -p "test_*.py" -v
+          PYTHONPATH="$PWD/ps5/tools" python3 -m unittest discover -s ps5/tools -p "test_*.py" -v
+          bash -n ps5/tools/build-standalone-ffpkg.sh
+          bash -n ps5/tools/setup-vkd3d.sh
+
+      - name: Validate release/ps5-X.Y.Z metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -I ps5/tools/release_guard.py version --ref "$GITHUB_REF")
+          CONTENT_VERSION=$(python3 -I ps5/tools/release_guard.py content-version --version "$VERSION")
+          python3 -I ps5/tools/release_guard.py check-repo --version "$VERSION" --root .
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=ps5-v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "content_version=$CONTENT_VERSION" >> "$GITHUB_OUTPUT"
+
+  launcher-win64:
+    name: Build recomp-launcher-ps5.exe (Win64)
+    needs: [prepare]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust (stable, MSVC)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ps5/launcher -> target
+
+      - name: Test & build release binary
+        working-directory: ps5/launcher
+        run: |
+          cargo test --release
+          cargo build --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recomp-launcher-ps5
+          path: ps5/launcher/target/release/recomp-launcher-ps5.exe
+          if-no-files-found: error
+
+  vkd3d-proton:
+    name: Build vkd3d-proton (MSYS2 UCRT64)
+    needs: [prepare]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore cached vkd3d-proton runtime
+        id: out
+        uses: actions/cache@v4
+        with:
+          path: out/vkd3d-runtime
+          key: rl-vkd3d-v1-${{ hashFiles('ps5/pins.env', 'ps5/tools/setup-vkd3d.sh') }}
+
+      - name: Toolchain (MSYS2 UCRT64)
+        if: steps.out.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          cache: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-glslang
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-tools
+
+      - name: Fetch & build vkd3d-proton
+        if: steps.out.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          bash ps5/tools/setup-vkd3d.sh vkd3d-proton
+          cd vkd3d-proton
+          meson setup build-ndebug --buildtype release -Db_ndebug=true --strip
+          ninja -C build-ndebug
+
+      - name: Stage vkd3d-runtime directory
+        if: steps.out.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p out/vkd3d-runtime/licenses
+          cp vkd3d-proton/build-ndebug/libs/d3d12/d3d12.dll out/vkd3d-runtime/
+          cp vkd3d-proton/build-ndebug/libs/d3d12core/d3d12core.dll out/vkd3d-runtime/
+          cp vkd3d-proton/LICENSE out/vkd3d-runtime/licenses/vkd3d-proton-LICENSE.txt
+          cp vkd3d-proton/COPYING out/vkd3d-runtime/licenses/vkd3d-proton-COPYING.txt
+          cp vkd3d-proton/subprojects/dxil-spirv/LICENSE.MIT out/vkd3d-runtime/licenses/dxil-spirv-LICENSE.MIT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vkd3d-runtime
+          path: out/vkd3d-runtime/
+          if-no-files-found: error
+
+  package:
+    name: Build PS5 release assets & SHA256SUMS.txt
+    needs: [prepare, launcher-win64, vkd3d-proton]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      CONTENT_VERSION: ${{ needs.prepare.outputs.content_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install PS5 cross-build & Wine prefix toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 \
+            mingw-w64 bison flex pkg-config zlib1g-dev \
+            wine64 wine zip unzip xz-utils
+
+      - name: Restore cached PS5 Wine PRXs & prefix seed
+        uses: actions/cache@v4
+        with:
+          path: ps5/.work/wine-cache
+          key: rl-wine-cache-v1-${{ hashFiles('ps5/pins.env', 'ps5/patches/prospero-win/0002-*', 'ps5/patches/prospero-win/0003-*', 'ps5/patches/prospero-win/0004-*', 'ps5/patches/prospero-win/0011-*', 'ps5/patches/prospero-win/0014-*', 'ps5/patches/prospero-win/0017-*', 'ps5/patches/prospero-win/0018-*', 'ps5/patches/prospero-win/0019-*', 'ps5/patches/prospero-win/0020-*', 'ps5/patches/prospero-win/0023-*', 'ps5/standalone/native/build_prefix_seed.py') }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: recomp-launcher-ps5
+          path: dl/launcher
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vkd3d-runtime
+          path: dl/vkd3d-runtime
+
+      - name: Build PPSA83603.zip, PPSA83603.ffpkg.zip & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          bash ps5/tools/build-standalone-ffpkg.sh \
+            --vkd3d-runtime dl/vkd3d-runtime \
+            --library-exe dl/launcher/recomp-launcher-ps5.exe \
+            --content-version "$CONTENT_VERSION" \
+            --wine-cache ps5/.work/wine-cache \
+            --output dist/PPSA83603.ffpkg \
+            --zip-output dist/release/PPSA83603.zip
+          python3 -I ps5/tools/release_guard.py check-zip-sce-sys \
+            --zip dist/release/PPSA83603.zip \
+            --sce-sys sce_sys
+          (cd dist && zip -6 "release/PPSA83603-${TAG}.ffpkg.zip" PPSA83603.ffpkg)
+          rm -f dist/PPSA83603.ffpkg
+          cp dl/launcher/recomp-launcher-ps5.exe "dist/release/recomp-launcher-${TAG}.exe"
+          python3 -I ps5/tools/release_guard.py sums dist/release
+          ls -lh dist/release/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recomplauncher-${{ needs.prepare.outputs.tag }}-release
+          path: dist/release/
+          if-no-files-found: error
+
+  draft:
+    name: Create or update draft GitHub Release
+    needs: [prepare, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: recomplauncher-${{ needs.prepare.outputs.tag }}-release
+          path: dist/release
+
+      - name: Verify every release file against SHA256SUMS.txt
+        run: python3 -I ps5/tools/release_guard.py verify dist/release
+
+      - name: Create or update draft release (never touches a published release)
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          guard() { python3 -I ps5/tools/release_guard.py "$@"; }
+          view="$RUNNER_TEMP/release.json"
+
+          decide() {
+            local code=0
+            gh release view "$TAG" --json tagName,isDraft,isImmutable,targetCommitish,assets \
+              > "$view" 2> "$RUNNER_TEMP/release.err" || code=$?
+            git -c credential.helper= -c credential.helper='!gh auth git-credential' \
+              ls-remote --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" > "$RUNNER_TEMP/tags.txt" \
+              || { echo "::error::git ls-remote --tags failed" >&2; return 1; }
+            guard decide --tag "$TAG" --sha "$GITHUB_SHA" --view-exit "$code" \
+              --view-stdout "$view" --view-stderr "$RUNNER_TEMP/release.err" \
+              --remote-tag "$RUNNER_TEMP/tags.txt"
+          }
+
+          notes="ps5/release-notes/${TAG}.md"
+          title="RecompLauncher PS5 ${TAG} (PPSA83603)"
+          action=$(decide)
+          echo "Release ${TAG}: ${action}"
+
+          if [[ $action == create ]]; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$title" \
+              --notes-file "$notes" dist/release/*
+          else
+            gh release edit "$TAG" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes"
+            [[ $(decide) == update ]]
+            gh release upload "$TAG" dist/release/* --clobber
+            [[ $(decide) == update ]]
+            guard stale dist/release --view-stdout "$view" | while IFS= read -r name; do
+              echo "::warning::draft $TAG still has asset $name, which this run did not upload"
+            done
+          fi
+
+          ZIP_SHA=$(sha256sum dist/release/PPSA83603.zip | awk '{print $1}')
+          {
+            echo "### Draft PS5 release ${TAG} (${action})"
+            echo
+            echo "Commit \`${GITHUB_SHA}\`; verify on PS5, then publish the draft by hand (GitHub creates tag \`${TAG}\`)."
+            echo
+            echo "#### SHA256SUMS.txt"
+            echo '```'
+            cat dist/release/SHA256SUMS.txt
+            echo '```'
+            echo
+            echo "#### Ready-to-submit ProsperoStore catalog entry (\`apps/PPSA83603.json\`)"
+            echo '```json'
+            python3 -c 'import json,sys; tag,repo,sha=sys.argv[1:4]; d=json.load(open("ps5/prosperostore/PPSA83603.json")); d.update(version=tag,source_repo=f"https://github.com/{repo}",artifact_url=f"https://github.com/{repo}/releases/download/{tag}/PPSA83603.zip",sha256=sha,icon_url=f"https://raw.githubusercontent.com/{repo}/{tag}/sce_sys/icon0.png"); print(json.dumps(d,indent=2))' "$TAG" "$GH_REPO" "$ZIP_SHA"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

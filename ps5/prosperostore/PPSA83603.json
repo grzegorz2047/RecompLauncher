@@ -1,0 +1,14 @@
+{
+  "titleid": "PPSA83603",
+  "name": "RecompLauncher",
+  "kind": "app",
+  "category": "emulators",
+  "description": "Browse, download, configure, and play static PC game recompilations on PS5 with DualSense TV UI, live recomplauncher.com catalog, Easy Setup, save backups, Touchpad Quick Menu & LAN Web Companion.",
+  "license": "GPL-3.0",
+  "author": "grzegorz2047",
+  "version": "ps5-v1.0.0",
+  "source_repo": "https://github.com/grzegorz2047/RecompLauncher",
+  "artifact_url": "https://github.com/grzegorz2047/RecompLauncher/releases/download/ps5-v1.0.0/PPSA83603.zip",
+  "sha256": "REPLACE_WITH_PPSA83603_ZIP_SHA256_FROM_RELEASE",
+  "icon_url": "https://raw.githubusercontent.com/grzegorz2047/RecompLauncher/ps5-v1.0.0/sce_sys/icon0.png"
+}

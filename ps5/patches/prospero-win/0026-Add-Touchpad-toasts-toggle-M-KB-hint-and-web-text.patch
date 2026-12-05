@@ -1,0 +1,696 @@
+From 58bd41d7d3710758302139b6d46736dae9999d8f Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 20:52:20 +0100
+Subject: [PATCH] Add Touchpad SETTINGS submenu, live toasts toggle, M+KB hint,
+ and web text fix
+
+---
+ native/wine64_main.c      |  84 +++++++++++++++++++++------
+ src/pw_game_menu.c        |  86 ++++++++++++++++++++-------
+ src/pw_game_menu.h        |  11 +++-
+ src/pw_launcher_render.c  |   5 +-
+ src/pw_webinput_page.c    |   6 +-
+ tests/test_pw_game_menu.c | 119 ++++++++++++++++++++++++++------------
+ 6 files changed, 230 insertions(+), 81 deletions(-)
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index db29e58..b5cd4e6 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -1534,15 +1534,37 @@ static int remote_session_refresh(void)
+     return 1;
+ }
+ 
+-/* The Touchpad menu notice line for PC remote input, or "" when off. */
++/* The Touchpad menu notice line for PC remote input, or DualSense M+KB hint when off. */
+ static void remote_menu_line(char *out, size_t capacity, int allow_input_toggle, int live_mouse_kb,
+-                             int pc_hide_pad)
++                             int pc_hide_pad, const PwGameInput *mouse_kb)
+ {
+     const char *addr = remote_input.address[0] ? remote_input.address : "PS5";
+     char peer[16];
+ 
+     out[0] = 0;
+-    if (remote_input.mode == PW_GAME_REMOTE_OFF) return;
++    if (remote_input.mode == PW_GAME_REMOTE_OFF) {
++        if (allow_input_toggle && live_mouse_kb) {
++            const char *stick = (mouse_kb && mouse_kb->mouse == PW_GAME_STICK_RIGHT) ? "R-STICK" : "L-STICK";
++            const char *dpad = "WASD";
++            int cross_is_mouse = 1;
++            if (mouse_kb) {
++                for (size_t i = 0; i < PW_GAME_BUTTON_COUNT; i++) {
++                    if (mouse_kb->bindings[i].mask == 0x0010u &&
++                        mouse_kb->bindings[i].kind == PW_GAME_BIND_KEY &&
++                        mouse_kb->bindings[i].code == 0x26u)
++                        dpad = "ARROWS";
++                    if (mouse_kb->bindings[i].mask == 0x4000u &&
++                        mouse_kb->bindings[i].kind != PW_GAME_BIND_MOUSE)
++                        cross_is_mouse = 0;
++                }
++            }
++            if (cross_is_mouse)
++                snprintf(out, capacity, "M+KB: %s=MOUSE  D-PAD=%s  X/R2=LMB  SQ/L2=RMB", stick, dpad);
++            else
++                snprintf(out, capacity, "M+KB: D-PAD=%s  X/R2=SPACE  %s=MOUSE", dpad, stick);
++        }
++        return;
++    }
+     if (remote_input.status != PW_OK) {
+         snprintf(out, capacity, "PC INPUT: FAILED TO OPEN PORT");
+         return;
+@@ -1669,8 +1691,8 @@ static int library_profile_live_settings(int *remote_out, int *toasts_out)
+     return 0;
+ }
+ 
+-/* Persists a live Touchpad-menu PC INPUT mode change back to the library profile. */
+-static void remote_save_profile_mode(int mode)
++/* Persists one `[section] key = value` update into the library profile. */
++static int library_profile_save_key(const char *section, const char *key, const char *value)
+ {
+     static uint8_t src[REMOTE_PROFILE_MAX], dst[REMOTE_PROFILE_MAX];
+     char path[256], tmp[272];
+@@ -1685,25 +1707,36 @@ static void remote_save_profile_mode(int mode)
+         close(fd);
+         if (got > 0) src_len = (size_t)got;
+     }
+-    if (pw_game_profile_set_value(src, src_len, "input", "remote", remote_mode_name(mode),
+-                                  dst, sizeof(dst), &dst_len) != PW_OK)
+-        return;
++    if (pw_game_profile_set_value(src, src_len, section, key, value, dst, sizeof(dst), &dst_len) != PW_OK)
++        return -1;
+     fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+     if (fd >= 0) {
+         ssize_t wrote = write(fd, dst, dst_len);
+         close(fd);
+-        if (wrote == (ssize_t)dst_len && rename(tmp, path) == 0) {
+-            remote_input.last_profile_mode = mode;
+-            return;
+-        }
++        if (wrote == (ssize_t)dst_len && rename(tmp, path) == 0) return 0;
+         (void)unlink(tmp);
+     }
+     fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+     if (fd >= 0) {
+-        if (write(fd, dst, dst_len) == (ssize_t)dst_len)
+-            remote_input.last_profile_mode = mode;
++        ssize_t wrote = write(fd, dst, dst_len);
+         close(fd);
++        if (wrote == (ssize_t)dst_len) return 0;
+     }
++    return -1;
++}
++
++/* Persists a live Touchpad-menu PC INPUT mode change back to the library profile. */
++static void remote_save_profile_mode(int mode)
++{
++    if (library_profile_save_key("input", "remote", remote_mode_name(mode)) == 0)
++        remote_input.last_profile_mode = mode;
++}
++
++/* Persists a live Touchpad-menu Notifications toggle back to the library profile. */
++static void toasts_save_profile_setting(int enabled)
++{
++    if (library_profile_save_key("display", "toasts", enabled ? "true" : "false") == 0)
++        title_toast.last_profile_toasts = enabled ? 1 : 0;
+ }
+ 
+ /* Deliberate DualSense input (ignoring minor stick drift) to reclaim control
+@@ -2365,6 +2398,8 @@ int main(int argc, char **argv)
+                 remote_switch(mode, now_ns(), NULL, NULL, NULL);
+                 game_menu.remote_mode = remote_input.mode;
+                 game_menu.remote_session = remote_input.session_state;
++                game_menu.toasts_toggle = 1;
++                game_menu.toasts_enabled = title_toast.enabled;
+             }
+         }
+         {
+@@ -2503,6 +2538,7 @@ int main(int argc, char **argv)
+                         int prev_toasts = title_toast.enabled;
+                         title_toast.last_profile_toasts = toasts;
+                         title_toast.enabled = toasts;
++                        game_menu.toasts_enabled = toasts;
+                         if (!toasts) toast_clear();
+                         else if (!prev_toasts && !game_menu.open)
+                             toast_post(now, PW_TITLE_TOAST_ACCENT_MINT,
+@@ -2640,6 +2676,7 @@ int main(int argc, char **argv)
+         static int menu_drawn_cursor = -1;
+         static uint32_t menu_drawn_lines = 0;
+         static int menu_drawn_confirm = 0;
++        static int menu_drawn_page = 0;
+         static char menu_telemetry[128] = "";
+         static char menu_notice[128] = "";
+         const PwPadPs5 *seen = &pad;
+@@ -2686,7 +2723,7 @@ int main(int argc, char **argv)
+                     menu_telemetry[0] = '\0';
+                     menu_notice[0] = '\0';
+                     remote_menu_line(menu_notice, sizeof(menu_notice), allow_input_toggle, live_mouse_kb,
+-                                     pc_hide_pad);
++                                     pc_hide_pad, &mouse_kb_input);
+                     char hud_path[256];
+                     snprintf(hud_path, sizeof(hud_path), "%s/hud_stats.txt", PW_WINE64_ROOT_DATA);
+                     int hfd = open(hud_path, O_RDONLY);
+@@ -2705,13 +2742,14 @@ int main(int argc, char **argv)
+                     }
+                 } else if (game_menu.open && remote_session_changed) {
+                     remote_menu_line(menu_notice, sizeof(menu_notice), allow_input_toggle, live_mouse_kb,
+-                                     pc_hide_pad);
++                                     pc_hide_pad, &mouse_kb_input);
+                     menu_drawn_open = 0;
+                 }
+                 if (was_open && !game_menu.open) {
+                     menu_drawn_open = 0;
+                     menu_drawn_cursor = -1;
+                     menu_drawn_confirm = 0;
++                    menu_drawn_page = 0;
+                     menu_notice[0] = '\0';
+                     shown_sequence = 0; /* force GDI library repaint on resume */
+                 }
+@@ -2744,10 +2782,16 @@ int main(int argc, char **argv)
+                         game_menu.pc_hide_pad = 0;
+                     }
+                     remote_menu_line(menu_notice, sizeof(menu_notice), allow_input_toggle, live_mouse_kb,
+-                                     pc_hide_pad);
++                                     pc_hide_pad, &mouse_kb_input);
+                     PS5LOG_LOG("PW_WINE64 menu action=cycle-remote mode=%s status=%s",
+                                remote_mode_name(remote_input.mode), pw_result_name(remote_input.status));
+                     menu_drawn_open = 0; /* redraw menu with updated mode and notice */
++                } else if (view.action == PW_GAME_MENU_ACTION_TOGGLE_TOASTS) {
++                    title_toast.enabled = game_menu.toasts_enabled ? 1 : 0;
++                    if (!title_toast.enabled) toast_clear();
++                    toasts_save_profile_setting(title_toast.enabled);
++                    PS5LOG_LOG("PW_WINE64 menu action=toggle-toasts enabled=%d", title_toast.enabled);
++                    menu_drawn_open = 0; /* redraw menu with updated Notifications state */
+                 } else if (view.action == PW_GAME_MENU_ACTION_DUMP_DIAG) {
+                     char req_path[256];
+                     snprintf(req_path, sizeof(req_path), "%s/dump_diag.req", PW_WINE64_ROOT_DATA);
+@@ -2948,7 +2992,8 @@ int main(int argc, char **argv)
+         if (game_menu.open && frame_shown) {
+             if (!menu_drawn_open || menu_drawn_cursor != game_menu.cursor ||
+                 menu_drawn_lines != menu_snapshot.lines ||
+-                menu_drawn_confirm != game_menu.pending_confirm) {
++                menu_drawn_confirm != game_menu.pending_confirm ||
++                menu_drawn_page != game_menu.page) {
+                 const PwPresentTarget menu_target = {
+                     frame_shown, PW_LAUNCHER_RENDER_WIDTH, PW_LAUNCHER_RENDER_HEIGHT,
+                     PW_LAUNCHER_RENDER_WIDTH * 4u, PW_WINE64_MAX_FRAME
+@@ -2964,6 +3009,7 @@ int main(int argc, char **argv)
+                             menu_drawn_cursor = game_menu.cursor;
+                             menu_drawn_lines = menu_snapshot.lines;
+                             menu_drawn_confirm = game_menu.pending_confirm;
++                            menu_drawn_page = game_menu.page;
+                             presented = 1;
+                         }
+                     } else if (__atomic_load_n(&display_closed, __ATOMIC_ACQUIRE)) {
+@@ -2973,6 +3019,8 @@ int main(int argc, char **argv)
+                             menu_drawn_open = 1;
+                             menu_drawn_cursor = game_menu.cursor;
+                             menu_drawn_lines = menu_snapshot.lines;
++                            menu_drawn_confirm = game_menu.pending_confirm;
++                            menu_drawn_page = game_menu.page;
+                             presented = 1;
+                         }
+                     }
+diff --git a/src/pw_game_menu.c b/src/pw_game_menu.c
+index 2bbb5d9..d0e19c4 100644
+--- a/src/pw_game_menu.c
++++ b/src/pw_game_menu.c
+@@ -6,9 +6,12 @@
+ enum {
+     ACTION_NONE,
+     ACTION_CLOSE,
++    ACTION_OPEN_SETTINGS,
++    ACTION_BACK,
+     ACTION_TOGGLE_INPUT,
+     ACTION_TOGGLE_PC_PAD,
+     ACTION_CYCLE_REMOTE,
++    ACTION_TOGGLE_TOASTS,
+     ACTION_RESTART_GAME,
+     ACTION_DUMP_DIAG,
+     ACTION_LIBRARY,
+@@ -17,7 +20,7 @@ enum {
+ };
+ typedef struct MenuLine { const char *text; int action; } MenuLine;
+ 
+-enum { MAX_MENU_LINES = 10 };
++enum { MAX_MENU_LINES = 12 };
+ 
+ static const char *remote_line_text(int mode)
+ {
+@@ -47,37 +50,49 @@ static int needs_confirm(int action)
+ static int build_lines(const PwGameMenu *menu, MenuLine *out)
+ {
+     int n = 0;
+-    out[n++] = (MenuLine){ "RESUME", ACTION_CLOSE };
+-    if (menu->input_toggle) {
+-        const char *label = menu->pc_hide_pad
+-            ? "INPUT MODE: PC K+M SESSION (PAD HIDDEN)"
+-            : (menu->input_mouse_kb ? "INPUT MODE: MOUSE+KB (X TO GAMEPAD)"
+-                                    : "INPUT MODE: GAMEPAD (X TO MOUSE+KB)");
+-        out[n++] = (MenuLine){ label, ACTION_TOGGLE_INPUT };
+-        if (menu->remote_session > 0 || menu->pc_hide_pad) {
++    if (menu->page == PW_GAME_MENU_PAGE_SETTINGS) {
++        if (menu->input_toggle) {
++            const char *label = menu->pc_hide_pad
++                ? "INPUT MODE: PC K+M SESSION (PAD HIDDEN)"
++                : (menu->input_mouse_kb ? "INPUT MODE: MOUSE+KB (X TO GAMEPAD)"
++                                        : "INPUT MODE: GAMEPAD (X TO MOUSE+KB)");
++            out[n++] = (MenuLine){ label, ACTION_TOGGLE_INPUT };
++            if (menu->remote_session > 0 || menu->pc_hide_pad) {
++                out[n++] = (MenuLine){
++                    menu->pc_hide_pad ? "RESTORE GAMEPAD (END PC K+M OVERRIDE)"
++                                      : "USE PC K+M FOR SESSION (HIDE GAMEPAD)",
++                    ACTION_TOGGLE_PC_PAD
++                };
++            }
++        }
++        if (menu->remote_toggle) {
++            out[n++] = (MenuLine){ remote_line_text(menu->remote_mode), ACTION_CYCLE_REMOTE };
++        }
++        if (menu->toasts_toggle) {
+             out[n++] = (MenuLine){
+-                menu->pc_hide_pad ? "RESTORE GAMEPAD (END PC K+M OVERRIDE)"
+-                                  : "USE PC K+M FOR SESSION (HIDE GAMEPAD)",
+-                ACTION_TOGGLE_PC_PAD
++                menu->toasts_enabled ? "NOTIFICATIONS: ON (X TO HIDE)" : "NOTIFICATIONS: OFF (X TO SHOW)",
++                ACTION_TOGGLE_TOASTS
+             };
+         }
++        out[n++] = (MenuLine){ "SAVE DIAGNOSTIC DUMP", ACTION_DUMP_DIAG };
++        out[n++] = (MenuLine){ "< BACK", ACTION_BACK };
++        return n;
+     }
+-    if (menu->remote_toggle) {
+-        out[n++] = (MenuLine){ remote_line_text(menu->remote_mode), ACTION_CYCLE_REMOTE };
++
++    out[n++] = (MenuLine){ "RESUME", ACTION_CLOSE };
++    out[n++] = (MenuLine){ "SETTINGS >", ACTION_OPEN_SETTINGS };
++    if (menu->keyboard) {
++        out[n++] = (MenuLine){ "ON-SCREEN KEYBOARD", ACTION_KEYBOARD };
+     }
+     out[n++] = (MenuLine){
+         menu->pending_confirm == ACTION_RESTART_GAME ? "CONFIRM RESTART GAME? (PRESS X)" : "RESTART GAME",
+         ACTION_RESTART_GAME
+     };
+-    out[n++] = (MenuLine){ "SAVE DIAGNOSTIC DUMP", ACTION_DUMP_DIAG };
+     out[n++] = (MenuLine){
+         menu->pending_confirm == ACTION_LIBRARY ? "CONFIRM RETURN TO LIBRARY? (PRESS X)"
+                                                 : "RETURN TO TRINITYXSX LIBRARY",
+         ACTION_LIBRARY
+     };
+-    if (menu->keyboard) {
+-        out[n++] = (MenuLine){ "ON-SCREEN KEYBOARD", ACTION_KEYBOARD };
+-    }
+     out[n++] = (MenuLine){
+         menu->pending_confirm == ACTION_EXIT ? "CONFIRM EXIT TO PS5 HOME? (PRESS X)" : "EXIT TO PS5 HOME",
+         ACTION_EXIT
+@@ -109,7 +124,8 @@ static void snapshot_of(const PwGameMenu *menu, struct pw_title_menu *snapshot)
+     snapshot->open = 1;
+     snapshot->lines = (uint32_t)count;
+     snapshot->selected = menu->cursor >= count ? count - 1 : menu->cursor;
+-    snprintf(snapshot->title, sizeof(snapshot->title), "TRINITYXSX MENU");
++    snprintf(snapshot->title, sizeof(snapshot->title), "%s",
++             menu->page == PW_GAME_MENU_PAGE_SETTINGS ? "TRINITYXSX SETTINGS" : "TRINITYXSX MENU");
+     for (int i = 0; i < count; i++)
+         snprintf(snapshot->line[i], sizeof(snapshot->line[i]), "%s", lines[i].text);
+ }
+@@ -132,12 +148,23 @@ int pw_game_menu_tick(PwGameMenu *menu, uint32_t held, uint32_t pressed, uint32_
+     if (!menu->open) {
+         if (toggle) {
+             menu->open = 1;
++            menu->page = PW_GAME_MENU_PAGE_MAIN;
+             menu->pending_confirm = 0;
++            count = build_lines(menu, lines);
+             menu->cursor = move(lines, count, -1, 1);
+         }
+-    } else if (toggle || (pressed & PW_GAME_MENU_CIRCLE)) {
++    } else if (toggle) {
+         menu->open = 0;
++        menu->page = PW_GAME_MENU_PAGE_MAIN;
++        menu->pending_confirm = 0;
++    } else if (pressed & PW_GAME_MENU_CIRCLE) {
+         menu->pending_confirm = 0;
++        if (menu->page == PW_GAME_MENU_PAGE_SETTINGS) {
++            menu->page = PW_GAME_MENU_PAGE_MAIN;
++            menu->cursor = 1; /* return focus to SETTINGS > */
++        } else {
++            menu->open = 0;
++        }
+     } else {
+         if (pressed & PW_GAME_MENU_UP) {
+             menu->cursor = move(lines, count, menu->cursor, -1);
+@@ -154,6 +181,14 @@ int pw_game_menu_tick(PwGameMenu *menu, uint32_t held, uint32_t pressed, uint32_
+             } else {
+                 menu->pending_confirm = 0;
+                 switch (act) {
++                case ACTION_OPEN_SETTINGS:
++                    menu->page = PW_GAME_MENU_PAGE_SETTINGS;
++                    menu->cursor = 0;
++                    break;
++                case ACTION_BACK:
++                    menu->page = PW_GAME_MENU_PAGE_MAIN;
++                    menu->cursor = 1; /* return focus to SETTINGS > */
++                    break;
+                 case ACTION_TOGGLE_INPUT:
+                     if (menu->pc_hide_pad) {
+                         menu->pc_hide_pad = 0;
+@@ -162,11 +197,13 @@ int pw_game_menu_tick(PwGameMenu *menu, uint32_t held, uint32_t pressed, uint32_
+                     }
+                     view->action = PW_GAME_MENU_ACTION_TOGGLE_INPUT;
+                     menu->open = 0;
++                    menu->page = PW_GAME_MENU_PAGE_MAIN;
+                     break;
+                 case ACTION_TOGGLE_PC_PAD:
+                     menu->pc_hide_pad = !menu->pc_hide_pad;
+                     view->action = PW_GAME_MENU_ACTION_TOGGLE_PC_PAD;
+                     menu->open = 0;
++                    menu->page = PW_GAME_MENU_PAGE_MAIN;
+                     break;
+                 case ACTION_CYCLE_REMOTE: {
+                     int had_session = menu->input_toggle && (menu->remote_session > 0 || menu->pc_hide_pad);
+@@ -179,9 +216,14 @@ int pw_game_menu_tick(PwGameMenu *menu, uint32_t held, uint32_t pressed, uint32_
+                     view->action = PW_GAME_MENU_ACTION_CYCLE_REMOTE;
+                     break;
+                 }
++                case ACTION_TOGGLE_TOASTS:
++                    menu->toasts_enabled = !menu->toasts_enabled;
++                    view->action = PW_GAME_MENU_ACTION_TOGGLE_TOASTS;
++                    break;
+                 case ACTION_RESTART_GAME:
+                     view->action = PW_GAME_MENU_ACTION_RESTART_GAME;
+                     menu->open = 0;
++                    menu->page = PW_GAME_MENU_PAGE_MAIN;
+                     break;
+                 case ACTION_DUMP_DIAG:
+                     view->action = PW_GAME_MENU_ACTION_DUMP_DIAG;
+@@ -189,17 +231,21 @@ int pw_game_menu_tick(PwGameMenu *menu, uint32_t held, uint32_t pressed, uint32_
+                 case ACTION_KEYBOARD:
+                     view->action = PW_GAME_MENU_ACTION_KEYBOARD;
+                     menu->open = 0;
++                    menu->page = PW_GAME_MENU_PAGE_MAIN;
+                     break;
+                 case ACTION_LIBRARY:
+                     view->action = PW_GAME_MENU_ACTION_LIBRARY;
+                     menu->open = 0;
++                    menu->page = PW_GAME_MENU_PAGE_MAIN;
+                     break;
+                 case ACTION_EXIT:
+                     view->action = PW_GAME_MENU_ACTION_EXIT;
+                     menu->open = 0;
++                    menu->page = PW_GAME_MENU_PAGE_MAIN;
+                     break;
+                 default:
+                     menu->open = 0;
++                    menu->page = PW_GAME_MENU_PAGE_MAIN;
+                     break;
+                 }
+             }
+diff --git a/src/pw_game_menu.h b/src/pw_game_menu.h
+index a7ed9a5..6d00bc8 100644
+--- a/src/pw_game_menu.h
++++ b/src/pw_game_menu.h
+@@ -7,8 +7,14 @@
+ /* TrinityXSX quick menu triggered by clicking the right half of the DualSense
+  * Touchpad (or L3+R3). Left-half Touchpad clicks pass through to the game as
+  * Xbox Back/Select (0x0020); two-finger clicks open the PS5 on-screen keyboard. */
++enum {
++    PW_GAME_MENU_PAGE_MAIN = 0,
++    PW_GAME_MENU_PAGE_SETTINGS = 1
++};
++
+ typedef struct PwGameMenu {
+     int open;
++    int page;               /* PW_GAME_MENU_PAGE_MAIN or PW_GAME_MENU_PAGE_SETTINGS */
+     int cursor;
+     int keyboard;           /* 1: the console's on-screen keyboard can be opened */
+     int input_toggle;       /* 1: allow toggling Gamepad <-> Mouse & Keyboard live */
+@@ -17,6 +23,8 @@ typedef struct PwGameMenu {
+     int remote_mode;        /* 0: off, 1: sender, 2: browser, 3: both */
+     int remote_session;     /* 0: idle, 1: connected, 2: capturing */
+     int pc_hide_pad;        /* 1: XInput hidden for the active PC session */
++    int toasts_toggle;      /* 1: allow toggling in-game notifications live */
++    int toasts_enabled;     /* 1: in-game notifications currently enabled */
+     int pending_confirm;    /* non-zero action awaiting a second Cross press */
+     uint32_t withheld;      /* buttons the game must not see yet */
+     uint32_t game_held;     /* what the game saw held last tick */
+@@ -32,7 +40,8 @@ enum {
+     PW_GAME_MENU_ACTION_EXIT,
+     PW_GAME_MENU_ACTION_TOGGLE_INPUT,
+     PW_GAME_MENU_ACTION_CYCLE_REMOTE,
+-    PW_GAME_MENU_ACTION_TOGGLE_PC_PAD
++    PW_GAME_MENU_ACTION_TOGGLE_PC_PAD,
++    PW_GAME_MENU_ACTION_TOGGLE_TOASTS
+ };
+ 
+ /* The pad as the game should see it this tick. */
+diff --git a/src/pw_launcher_render.c b/src/pw_launcher_render.c
+index 113d2c3..59eaa7d 100644
+--- a/src/pw_launcher_render.c
++++ b/src/pw_launcher_render.c
+@@ -31,6 +31,7 @@ static const Glyph glyphs[]={
+     {'8',{0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e}},
+     {'9',{0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c}},
+     {':',{0x00,0x0c,0x0c,0x00,0x0c,0x0c,0x00}},
++    {'<',{0x02,0x04,0x08,0x10,0x08,0x04,0x02}},
+     {'=',{0x00,0x00,0x1f,0x00,0x1f,0x00,0x00}},
+     {'>',{0x08,0x04,0x02,0x01,0x02,0x04,0x08}},
+     {'?',{0x0e,0x11,0x01,0x02,0x04,0x00,0x04}},
+@@ -384,7 +385,9 @@ int pw_launcher_render_menu(const struct pw_title_menu *menu,const char *telemet
+         text(&c,px+66,py+ph-105,notice,3,snow,pw-132);
+     }
+ 
+-    const char *hint="D-PAD MOVE    X SELECT    O / TOUCHPAD RESUME";
++    const char *hint=strstr(heading,"SETTINGS")
++        ?"D-PAD MOVE    X SELECT    O BACK    TOUCHPAD RESUME"
++        :"D-PAD MOVE    X SELECT    O / TOUCHPAD RESUME";
+     text(&c,px+52,py+ph-48,hint,3,muted,pw-104);
+     return PW_OK;
+ }
+diff --git a/src/pw_webinput_page.c b/src/pw_webinput_page.c
+index 2d472f3..fed0675 100644
+--- a/src/pw_webinput_page.c
++++ b/src/pw_webinput_page.c
+@@ -124,7 +124,7 @@ const char pw_webinput_page[] =
+     "  needAddr: \042Wpisz adres PS5 (np. 192.168.1.170).\042, needPin: \042Wpisz PIN z menu Touchpada na PS5.\042,\012"
+     "  connecting: \042\305\201\304\205czenie z pomocnikiem\342\200\246\042, helper: \042Pomocnik dzia\305\202a.\042,\012"
+     "  helperGone: \042Pomocnik txin-sender nie dzia\305\202a. Uruchom go ponownie i od\305\233wie\305\274 stron\304\231.\042,\012"
+-    "  badPin: \042PS5 nie przyj\304\205\305\202 po\305\202\304\205czenia: z\305\202y PIN, zbyt wiele pr\303\263b albo w ustawieniach TrinityXSX nie wybrano trybu Przegl\304\205darka.\042,\012"
++    "  badPin: \042PS5 nie przyj\304\205\305\202 po\305\202\304\205czenia: z\305\202y PIN, zbyt wiele pr\303\263b albo w ustawieniach TrinityXSX nie wybrano trybu Przegl\304\205darka (lub Przegl\304\205darka + txin-sender).\042,\012"
+     "  ps5Gone: \042Po\305\202\304\205czenie z PS5 przerwane.\042,\012"
+     "  ps5Retry: \042Po\305\202\304\205czenie z PS5 przerwane (mo\305\274e uruchamia si\304\231 gra). \305\201\304\205cz\304\231 ponownie\342\200\246\042,\012"
+     "  ps5Back: \042Zn\303\263w po\305\202\304\205czono z PS5. Kliknij Pe\305\202ny ekran, \305\274eby gra\304\207 dalej.\042,\012"
+@@ -159,7 +159,7 @@ const char pw_webinput_page[] =
+     "  needAddr: \042Enter the PS5's address (e.g. 192.168.1.170).\042, needPin: \042Enter the PIN from the PS5's Touchpad menu.\042,\012"
+     "  connecting: \042Connecting to the helper\342\200\246\042, helper: \042Helper running.\042,\012"
+     "  helperGone: \042The txin-sender helper is not running. Start it again and reload this page.\042,\012"
+-    "  badPin: \042The PS5 refused: wrong PIN, too many tries, or TrinityXSX's settings do not have Browser selected.\042,\012"
++    "  badPin: \042The PS5 refused: wrong PIN, too many tries, or TrinityXSX's settings do not have Browser (or Browser + txin-sender) selected.\042,\012"
+     "  ps5Gone: \042The connection to the PS5 was lost.\042,\012"
+     "  ps5Retry: \042The connection to the PS5 dropped (a game starting\077). Reconnecting\342\200\246\042,\012"
+     "  ps5Back: \042Connected to the PS5 again. Click Full screen to carry on.\042,\012"
+@@ -441,4 +441,4 @@ const char pw_webinput_page[] =
+     "</script>\012"
+     "</body>\012"
+     "</html>\012";
+-const size_t pw_webinput_page_length = 22634;
++const size_t pw_webinput_page_length = 22695;
+diff --git a/tests/test_pw_game_menu.c b/tests/test_pw_game_menu.c
+index 3616c9f..f6bed8f 100644
+--- a/tests/test_pw_game_menu.c
++++ b/tests/test_pw_game_menu.c
+@@ -40,21 +40,33 @@ int main(void)
+     assert(!tick(SQUARE | L3));
+     assert_view(SQUARE | L3, L3, 0, 0);
+ 
+-    /* Touchpad opens it: the game sees everything it held released. */
++    /* Touchpad opens the main menu: the game sees everything it held released. */
+     assert(tick(SQUARE | TOUCHPAD));
+     assert_view(0, 0, SQUARE | L3, 1);
+-    assert(shown.open && shown.lines == 7 && !strcmp(shown.title, "TRINITYXSX MENU"));
++    assert(shown.open && shown.lines == 6 && !strcmp(shown.title, "TRINITYXSX MENU"));
+     assert(!strcmp(shown.line[0], "RESUME"));
+-    assert(strstr(shown.line[1], "GAMEPAD") != NULL);
++    assert(!strcmp(shown.line[1], "SETTINGS >"));
++    assert(!strcmp(shown.line[2], "ON-SCREEN KEYBOARD"));
++    assert(!strcmp(shown.line[3], "RESTART GAME"));
++    assert(!strcmp(shown.line[4], "RETURN TO TRINITYXSX LIBRARY"));
++    assert(!strcmp(shown.line[5], "EXIT TO PS5 HOME"));
+     assert(shown.selected == 0);
+ 
+-    /* Move down to INPUT MODE and press Cross -> toggles to Mouse+KB and closes. */
++    /* Open SETTINGS > -> title changes and INPUT MODE is the first item. */
+     assert(tick(0));
+     assert_view(0, 0, 0, 1);
+     assert(tick(DOWN) && shown.selected == 1);
++    assert(tick(0) && tick(CROSS));
++    assert(menu.open && shown.open && !strcmp(shown.title, "TRINITYXSX SETTINGS"));
++    assert(shown.lines == 3 && shown.selected == 0);
++    assert(strstr(shown.line[0], "GAMEPAD") != NULL);
++    assert(!strcmp(shown.line[1], "SAVE DIAGNOSTIC DUMP"));
++    assert(!strcmp(shown.line[2], "< BACK"));
++
++    /* Press Cross on INPUT MODE -> toggles to Mouse+KB and closes menu back to main page. */
+     assert(tick(0));
+     assert(!tick(CROSS | R2));
+-    assert(!menu.open && !shown.open);
++    assert(!menu.open && !shown.open && menu.page == PW_GAME_MENU_PAGE_MAIN);
+     assert(view.action == PW_GAME_MENU_ACTION_TOGGLE_INPUT);
+     assert(menu.input_mouse_kb == 1);
+     assert_view(0, 0, 0, 0);
+@@ -66,55 +78,74 @@ int main(void)
+     assert(!tick(SQUARE | R2));
+     assert_view(SQUARE | R2, R2, 0, 0);
+ 
+-    /* Reopen: INPUT MODE now shows MOUSE+KB and toggles back to Gamepad. */
++    /* Reopen -> enters main menu; enter SETTINGS -> INPUT MODE shows MOUSE+KB and toggles back. */
+     assert(!tick(0));
+-    assert(tick(TOUCHPAD) && shown.open && strstr(shown.line[1], "MOUSE+KB") != NULL);
++    assert(tick(TOUCHPAD) && shown.open && !strcmp(shown.title, "TRINITYXSX MENU"));
+     assert(tick(0) && tick(DOWN) && shown.selected == 1);
++    assert(tick(0) && tick(CROSS) && !strcmp(shown.title, "TRINITYXSX SETTINGS"));
++    assert(strstr(shown.line[0], "MOUSE+KB") != NULL && shown.selected == 0);
+     assert(tick(0) && !tick(CROSS));
+     assert(view.action == PW_GAME_MENU_ACTION_TOGGLE_INPUT && menu.input_mouse_kb == 0);
+ 
+-    /* Circle closes without action. */
+-    assert(!tick(0) && tick(L3 | R3) && tick(0) && !tick(CIRCLE));
+-    assert(!menu.open && view.action == PW_GAME_MENU_ACTION_NONE);
++    /* Circle inside SETTINGS returns to main menu with cursor on SETTINGS >; Circle again closes. */
++    assert(!tick(0) && tick(L3 | R3) && shown.open && !strcmp(shown.title, "TRINITYXSX MENU"));
++    assert(tick(0) && tick(DOWN) && tick(0) && tick(CROSS) && !strcmp(shown.title, "TRINITYXSX SETTINGS"));
++    assert(tick(0) && tick(CIRCLE) && menu.open && !strcmp(shown.title, "TRINITYXSX MENU") && shown.selected == 1);
++    assert(tick(0) && !tick(CIRCLE) && !menu.open && view.action == PW_GAME_MENU_ACTION_NONE);
++
++    /* < BACK returns to main menu on SETTINGS >; Touchpad from SETTINGS closes the whole menu. */
++    assert(!tick(0) && tick(TOUCHPAD) && tick(0) && tick(DOWN) && tick(0) && tick(CROSS));
++    assert(!strcmp(shown.title, "TRINITYXSX SETTINGS"));
++    assert(tick(0) && tick(UP) && !strcmp(shown.line[shown.selected], "< BACK"));
++    assert(tick(0) && tick(CROSS) && menu.open && !strcmp(shown.title, "TRINITYXSX MENU") && shown.selected == 1);
++    assert(tick(0) && tick(CROSS) && !strcmp(shown.title, "TRINITYXSX SETTINGS"));
++    assert(tick(0) && !tick(TOUCHPAD) && !menu.open && menu.page == PW_GAME_MENU_PAGE_MAIN);
+ 
+-    /* Without input_toggle and keyboard, only core 5 lines appear. */
++    /* Without keyboard, main menu has 5 core lines; SETTINGS has diagnostic dump + < BACK. */
+     memset(&menu, 0, sizeof(menu));
+     held = 0;
+     assert(tick(TOUCHPAD) && shown.lines == 5);
+-    assert(!strcmp(shown.line[0], "RESUME") && !strcmp(shown.line[1], "RESTART GAME"));
++    assert(!strcmp(shown.line[0], "RESUME") && !strcmp(shown.line[1], "SETTINGS >"));
++    assert(!strcmp(shown.line[2], "RESTART GAME"));
++    assert(tick(0) && tick(DOWN) && tick(0) && tick(CROSS));
++    assert(!strcmp(shown.title, "TRINITYXSX SETTINGS") && shown.lines == 2);
++    assert(!strcmp(shown.line[0], "SAVE DIAGNOSTIC DUMP") && !strcmp(shown.line[1], "< BACK"));
++    assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_DUMP_DIAG);
+ 
+-    /* Remote PC input toggle cycles OFF -> BROWSER -> BOTH -> OFF while keeping menu open. */
++    /* Remote PC input toggle inside SETTINGS cycles OFF -> BROWSER -> BOTH -> OFF while keeping menu open. */
+     memset(&menu, 0, sizeof(menu));
+     menu.keyboard = 1;
+     menu.input_toggle = 1;
+     menu.remote_toggle = 1;
+     menu.remote_mode = 0;
+     held = 0;
+-    assert(tick(TOUCHPAD) && shown.open && shown.lines == 8);
+-    assert(strstr(shown.line[2], "PC INPUT: OFF") != NULL);
+-    assert(tick(0) && tick(DOWN) && tick(0) && tick(DOWN) && shown.selected == 2);
++    assert(tick(TOUCHPAD) && shown.open && shown.lines == 6);
++    assert(tick(0) && tick(DOWN) && tick(0) && tick(CROSS));
++    assert(!strcmp(shown.title, "TRINITYXSX SETTINGS") && shown.lines == 4);
++    assert(strstr(shown.line[1], "PC INPUT: OFF") != NULL);
++    assert(tick(0) && tick(DOWN) && shown.selected == 1);
+     assert(tick(0) && tick(CROSS));
+     assert(menu.open && view.action == PW_GAME_MENU_ACTION_CYCLE_REMOTE && menu.remote_mode == 2);
+-    assert(strstr(shown.line[2], "BROWSER + PIN") != NULL);
++    assert(strstr(shown.line[1], "BROWSER + PIN") != NULL);
+     assert(tick(0) && tick(CROSS));
+     assert(menu.open && view.action == PW_GAME_MENU_ACTION_CYCLE_REMOTE && menu.remote_mode == 3);
+-    assert(strstr(shown.line[2], "BROWSER + SENDER") != NULL);
++    assert(strstr(shown.line[1], "BROWSER + SENDER") != NULL);
+     assert(tick(0) && tick(CROSS));
+     assert(menu.open && view.action == PW_GAME_MENU_ACTION_CYCLE_REMOTE && menu.remote_mode == 0);
+ 
+-    /* Active PC session surfaces one-click session gamepad hide and restores cleanly. */
++    /* Active PC session surfaces one-click session gamepad hide inside SETTINGS and restores cleanly. */
+     menu.remote_mode = 3;
+     menu.remote_session = 2;
+-    assert(tick(0) && shown.lines == 9);
+-    assert(strstr(shown.line[2], "USE PC K+M FOR SESSION") != NULL);
+-    assert(shown.selected == 2);
++    assert(tick(0) && shown.lines == 5);
++    assert(strstr(shown.line[1], "USE PC K+M FOR SESSION") != NULL);
++    assert(shown.selected == 1);
+     assert(!tick(CROSS) && !menu.open);
+     assert(view.action == PW_GAME_MENU_ACTION_TOGGLE_PC_PAD && menu.pc_hide_pad == 1);
+-    assert(!tick(0) && tick(TOUCHPAD) && shown.open);
+-    assert(strstr(shown.line[1], "PAD HIDDEN") != NULL);
+-    assert(strstr(shown.line[2], "RESTORE GAMEPAD") != NULL);
++    assert(!tick(0) && tick(TOUCHPAD) && tick(0) && tick(DOWN) && tick(0) && tick(CROSS));
++    assert(!strcmp(shown.title, "TRINITYXSX SETTINGS"));
++    assert(strstr(shown.line[0], "PAD HIDDEN") != NULL);
++    assert(strstr(shown.line[1], "RESTORE GAMEPAD") != NULL);
+     /* Selecting INPUT MODE clears the temporary PC pad-hide override. */
+-    assert(tick(0) && tick(DOWN) && shown.selected == 1);
+     assert(tick(0) && !tick(CROSS));
+     assert(view.action == PW_GAME_MENU_ACTION_TOGGLE_INPUT && menu.pc_hide_pad == 0);
+ 
+@@ -122,27 +153,25 @@ int main(void)
+     menu.remote_mode = 3;
+     menu.remote_session = 2;
+     menu.pc_hide_pad = 1;
+-    assert(!tick(0) && tick(TOUCHPAD) && shown.open && shown.lines == 9);
+-    assert(tick(0) && tick(DOWN) && tick(0) && tick(DOWN) && tick(0) && tick(DOWN) && shown.selected == 3);
+-    assert(strstr(shown.line[3], "PC INPUT: BROWSER + SENDER") != NULL);
++    assert(!tick(0) && tick(TOUCHPAD) && tick(0) && tick(DOWN) && tick(0) && tick(CROSS));
++    assert(shown.lines == 5);
++    assert(tick(0) && tick(DOWN) && tick(0) && tick(DOWN) && shown.selected == 2);
++    assert(strstr(shown.line[2], "PC INPUT: BROWSER + SENDER") != NULL);
+     assert(tick(0) && tick(CROSS));
+     assert(menu.open && view.action == PW_GAME_MENU_ACTION_CYCLE_REMOTE);
+     assert(menu.remote_mode == 0 && menu.remote_session == 0 && menu.pc_hide_pad == 0);
+-    assert(shown.lines == 8 && shown.selected == 2 && strstr(shown.line[2], "PC INPUT: OFF") != NULL);
++    assert(shown.lines == 4 && shown.selected == 1 && strstr(shown.line[1], "PC INPUT: OFF") != NULL);
+ 
+-    /* Destructive session actions (RESTART / LIBRARY / EXIT) require a second Cross press. */
++    /* Destructive session actions (RESTART / LIBRARY / EXIT) on main menu require a second Cross press. */
+     memset(&menu, 0, sizeof(menu));
+     held = 0;
+     assert(tick(TOUCHPAD) && shown.open && shown.lines == 5);
+-    /* Line 1: RESTART GAME -> first Cross arms confirmation, cursor move cancels it. */
+-    assert(tick(0) && tick(DOWN) && shown.selected == 1 && !strcmp(shown.line[1], "RESTART GAME"));
++    /* Line 2: RESTART GAME -> first Cross arms confirmation, cursor move cancels it. */
++    assert(tick(0) && tick(DOWN) && tick(0) && tick(DOWN) && shown.selected == 2 && !strcmp(shown.line[2], "RESTART GAME"));
+     assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_NONE);
+-    assert(strstr(shown.line[1], "CONFIRM RESTART GAME") != NULL);
+-    assert(tick(0) && tick(DOWN) && shown.selected == 2 && !strcmp(shown.line[1], "RESTART GAME"));
+-    /* Line 2: SAVE DIAGNOSTIC DUMP executes immediately on first Cross (non-destructive). */
+-    assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_DUMP_DIAG);
++    assert(strstr(shown.line[2], "CONFIRM RESTART GAME") != NULL);
++    assert(tick(0) && tick(DOWN) && shown.selected == 3 && !strcmp(shown.line[2], "RESTART GAME"));
+     /* Line 3: RETURN TO LIBRARY -> first Cross arms, second Cross executes and closes. */
+-    assert(tick(0) && tick(DOWN) && shown.selected == 3);
+     assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_NONE);
+     assert(strstr(shown.line[3], "CONFIRM RETURN TO LIBRARY") != NULL);
+     assert(tick(0) && !tick(CROSS) && !menu.open && view.action == PW_GAME_MENU_ACTION_LIBRARY);
+@@ -157,6 +186,20 @@ int main(void)
+     assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_NONE);
+     assert(tick(0) && !tick(CROSS) && !menu.open && view.action == PW_GAME_MENU_ACTION_EXIT);
+ 
++    /* Live in-game notifications toggle inside SETTINGS stays open and flips ON <-> OFF on single Cross. */
++    memset(&menu, 0, sizeof(menu));
++    menu.toasts_toggle = 1;
++    menu.toasts_enabled = 1;
++    held = 0;
++    assert(tick(TOUCHPAD) && shown.open && shown.lines == 5);
++    assert(tick(0) && tick(DOWN) && tick(0) && tick(CROSS));
++    assert(!strcmp(shown.title, "TRINITYXSX SETTINGS") && shown.lines == 3 && shown.selected == 0);
++    assert(strstr(shown.line[0], "NOTIFICATIONS: ON") != NULL);
++    assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_TOGGLE_TOASTS);
++    assert(menu.toasts_enabled == 0 && strstr(shown.line[0], "NOTIFICATIONS: OFF") != NULL);
++    assert(tick(0) && tick(CROSS) && menu.open && view.action == PW_GAME_MENU_ACTION_TOGGLE_TOASTS);
++    assert(menu.toasts_enabled == 1 && strstr(shown.line[0], "NOTIFICATIONS: ON") != NULL);
++
+     /* Two-finger touchpad click is reserved for the on-screen keyboard. */
+     memset(&menu, 0, sizeof(menu));
+     assert(!pw_game_menu_tick(&menu, TOUCHPAD, TOUCHPAD, 0, 1, &shown, &view));
+-- 
+2.48.1.windows.1
+

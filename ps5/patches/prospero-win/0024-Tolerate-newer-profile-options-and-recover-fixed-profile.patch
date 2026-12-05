@@ -1,0 +1,721 @@
+From bd5b4d748954741d54d91bc0ca97123cf98b45ef Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:42:09 +0100
+Subject: [PATCH] Tolerate newer profile options and recover fixed profile
+
+---
+ native/pw_wine_library.c     |   3 +-
+ native/pw_wine_library.h     |   1 +
+ native/wine64_main.c         | 122 ++++++++++++++++++++++++++++++++++-
+ src/pw_app_profile.c         |  59 +++++++++++++++--
+ src/pw_app_profile.h         |   5 ++
+ src/pw_game_profile.c        |  91 ++++++++++++++++++++++----
+ src/pw_game_profile.h        |   8 +++
+ tests/test_pw_app_profile.c  |  40 ++++++++++++
+ tests/test_pw_game_profile.c |  81 +++++++++++++++++++++++
+ tests/test_pw_wine_library.c |  23 +++++--
+ 10 files changed, 407 insertions(+), 26 deletions(-)
+
+diff --git a/native/pw_wine_library.c b/native/pw_wine_library.c
+index b461285..6cd52e8 100644
+--- a/native/pw_wine_library.c
++++ b/native/pw_wine_library.c
+@@ -181,7 +181,8 @@ int pw_wine_library_load(PwWineLibrary *library, const char *root)
+         length = read_file(path, text, sizeof(text) - 1);
+         if (length < 0) entry->status = PW_ERR_NOT_FOUND;
+         else if (length >= (ssize_t)sizeof(text) - 1) entry->status = PW_ERR_LIMIT;
+-        else entry->status = pw_game_profile_parse(text, (size_t)length, &entry->profile);
++        else entry->status = pw_game_profile_parse_compat(text, (size_t)length,
++                                                          &entry->profile, &entry->ignored);
+     }
+     return PW_OK;
+ }
+diff --git a/native/pw_wine_library.h b/native/pw_wine_library.h
+index b47ab9a..63423b5 100644
+--- a/native/pw_wine_library.h
++++ b/native/pw_wine_library.h
+@@ -27,6 +27,7 @@ enum {
+ typedef struct PwWineLibraryEntry {
+     char file[PW_WINE_LIBRARY_NAME];    /* <name>.profile */
+     int status;                         /* PW_OK, or why the profile was refused */
++    uint32_t ignored;                   /* forward-compat skipped sections/keys/values */
+     PwGameProfile profile;              /* valid when status is PW_OK */
+ } PwWineLibraryEntry;
+ 
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index c0ce97c..5a9ab68 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -852,6 +852,10 @@ static void populate_catalog(void)
+                        pw_result_name(entry->status));
+             continue;
+         }
++        if (entry->ignored > 0) {
++            PS5LOG_LOG("PW_WINE64 profile compat file=%s id=%s ignored=%u",
++                       entry->file, entry->profile.app.id, (unsigned)entry->ignored);
++        }
+         const PwGameProfile *game = &entry->profile;
+         if (game->display.width)
+             snprintf(catalog_detail[catalog_count], sizeof(catalog_detail[0]), "%s  %s  %ux%u",
+@@ -1128,6 +1132,116 @@ static void trinityxsx_sync_runtime_elevated(const char *root)
+     PS5LOG_LOG("PW_WINE64 runtime_sync status=updated seed=%s uid=%ld", seed_xcl, (long)getuid());
+ }
+ 
++/* If the single-program fixed profile (e.g. trinityxsx-library) is missing or
++ * unreadable even under forward-compatible parsing, preserve the broken file
++ * alongside it and restore the bundled seed profile from data-seed so the
++ * title can still boot instead of exiting with no-fixed-profile. */
++static int trinityxsx_recover_fixed_profile(const char *root, const char *profile_id, int load_status)
++{
++    static uint8_t buf[PW_APP_PROFILE_MAX_BYTES];
++    static PwGameProfile check;
++    char seed_profile[PATH_MAX], dst_dir[PATH_MAX], dst_profile[PATH_MAX], dst_broken[PATH_MAX];
++    char seed_lst[PATH_MAX], dst_lst[PATH_MAX], dst_lst_broken[PATH_MAX], dst_lst_tmp[PATH_MAX];
++    char expected_file[PW_WINE_LIBRARY_NAME];
++    const char *seed_root = NULL;
++    int profile_ok = 0, profile_restored = 0;
++
++    if (!root || !profile_id || !profile_id[0]) return -1;
++    if (snprintf(expected_file, sizeof(expected_file), "%s.profile", profile_id) >= (int)sizeof(expected_file) ||
++        snprintf(dst_dir, sizeof(dst_dir), "%s/profiles", root) >= (int)sizeof(dst_dir) ||
++        snprintf(dst_profile, sizeof(dst_profile), "%s/profiles/%s.profile", root, profile_id) >= (int)sizeof(dst_profile) ||
++        snprintf(dst_broken, sizeof(dst_broken), "%s/profiles/%s.profile.broken", root, profile_id) >= (int)sizeof(dst_broken) ||
++        snprintf(dst_lst, sizeof(dst_lst), "%s/profiles/profiles.lst", root) >= (int)sizeof(dst_lst) ||
++        snprintf(dst_lst_broken, sizeof(dst_lst_broken), "%s/profiles/profiles.lst.broken", root) >= (int)sizeof(dst_lst_broken) ||
++        snprintf(dst_lst_tmp, sizeof(dst_lst_tmp), "%s/profiles/profiles.lst.tmp", root) >= (int)sizeof(dst_lst_tmp))
++        return -1;
++
++    {
++        int pfd = open(dst_profile, O_RDONLY);
++        if (pfd >= 0) {
++            ssize_t got = read(pfd, buf, sizeof(buf));
++            close(pfd);
++            if (got > 0 && pw_game_profile_parse_compat(buf, (size_t)got, &check, NULL) == PW_OK &&
++                strcmp(check.app.id, profile_id) == 0)
++                profile_ok = 1;
++        }
++    }
++
++    for (size_t i = 0; i < sizeof(runtime_roots) / sizeof(runtime_roots[0]); i++) {
++        if (snprintf(seed_profile, sizeof(seed_profile), "%s/data-seed/profiles/%s.profile",
++                     runtime_roots[i], profile_id) >= (int)sizeof(seed_profile))
++            continue;
++        int fd = open(seed_profile, O_RDONLY);
++        if (fd >= 0) {
++            close(fd);
++            seed_root = runtime_roots[i];
++            break;
++        }
++    }
++    if (!profile_ok && !seed_root) {
++        PS5LOG_LOG("PW_WINE64 fixed_profile recovery seed missing profile=%s", profile_id);
++        return -1;
++    }
++
++    (void)mkdir(dst_dir, 0777);
++    (void)chmod(dst_dir, 0777);
++    struct stat st;
++    if (!profile_ok) {
++        if (lstat(dst_profile, &st) == 0) (void)rename(dst_profile, dst_broken);
++        if (trinityxsx_copy_file_atomic(seed_profile, dst_profile) != 0) {
++            PS5LOG_LOG("PW_WINE64 fixed_profile recovery copy failed profile=%s errno=%d", profile_id, errno);
++            return -1;
++        }
++        profile_restored = 1;
++    }
++
++    if (load_status != PW_OK) {
++        if (seed_root &&
++            snprintf(seed_lst, sizeof(seed_lst), "%s/data-seed/profiles/profiles.lst", seed_root) <
++            (int)sizeof(seed_lst)) {
++            if (lstat(dst_lst, &st) == 0) (void)rename(dst_lst, dst_lst_broken);
++            (void)trinityxsx_copy_file_atomic(seed_lst, dst_lst);
++        }
++    } else if (library.listed_by == PW_WINE_LIBRARY_INDEXED) {
++        int listed = 0;
++        for (uint32_t i = 0; i < library.count; i++) {
++            if (strcmp(library.entries[i].file, expected_file) == 0) {
++                listed = 1;
++                break;
++            }
++        }
++        if (!listed) {
++            size_t used = 0;
++            int fd = open(dst_lst, O_RDONLY);
++            if (fd >= 0) {
++                ssize_t got = read(fd, buf, sizeof(buf) - sizeof(expected_file) - 2u);
++                close(fd);
++                if (got > 0) used = (size_t)got;
++            }
++            if (used > 0 && buf[used - 1] != '\n') buf[used++] = '\n';
++            size_t flen = strlen(expected_file);
++            if (used + flen + 1u <= sizeof(buf)) {
++                memcpy(buf + used, expected_file, flen);
++                used += flen;
++                buf[used++] = '\n';
++                int out = open(dst_lst_tmp, O_CREAT | O_WRONLY | O_TRUNC, 0666);
++                if (out >= 0) {
++                    ssize_t wrote = write(out, buf, used);
++                    close(out);
++                    if (wrote == (ssize_t)used && rename(dst_lst_tmp, dst_lst) == 0)
++                        (void)chmod(dst_lst, 0777);
++                    else
++                        (void)unlink(dst_lst_tmp);
++                }
++            }
++        }
++    }
++
++    PS5LOG_LOG("PW_WINE64 fixed_profile recovered profile=%s restored=%d seed=%s",
++               profile_id, profile_restored, seed_root ? seed_profile : "none");
++    return 0;
++}
++
+ /* ---- library ------------------------------------------------------------ */
+ 
+ /* Complete the one-shot helper exchange before loading profiles or starting
+@@ -1149,6 +1263,12 @@ static int open_library(void)
+     trinityxsx_sync_runtime_elevated(library_root);
+     status = pw_wine_library_load(&library, library_root);
+     populate_catalog();
++    if (single_program() && (status != PW_OK || !find_catalog_app(fixed_profile))) {
++        if (trinityxsx_recover_fixed_profile(library_root, fixed_profile, status) == 0) {
++            status = pw_wine_library_load(&library, library_root);
++            populate_catalog();
++        }
++    }
+     PS5LOG_LOG("PW_WINE64 library status=%s listed_by=%d scan_errno=%d entries=%u games=%u "
+                    "root=%s", pw_result_name(status), library.listed_by, library.scan_error,
+                (unsigned)library.count, (unsigned)catalog_count, library_root);
+@@ -1499,7 +1619,7 @@ static int library_profile_live_settings(int *remote_out, int *toasts_out)
+     if (fd < 0) return -1;
+     n = read(fd, text, sizeof(text));
+     close(fd);
+-    if (n <= 0 || pw_game_profile_parse(text, (size_t)n, &parsed) != PW_OK) return -1;
++    if (n <= 0 || pw_game_profile_parse_compat(text, (size_t)n, &parsed, NULL) != PW_OK) return -1;
+     if (remote_out) *remote_out = (int)parsed.input.remote;
+     if (toasts_out) *toasts_out = parsed.display.toasts ? 1 : 0;
+     return 0;
+diff --git a/src/pw_app_profile.c b/src/pw_app_profile.c
+index c246f57..fa7ddcc 100644
+--- a/src/pw_app_profile.c
++++ b/src/pw_app_profile.c
+@@ -233,9 +233,32 @@ static int has_exe_extension(const char *path)
+            lower_ascii((unsigned char)path[length - 1u]) == 'e';
+ }
+ 
++static int valid_unknown_key(const uint8_t *key, size_t length)
++{
++    if (!length)
++        return 0;
++    for (size_t index = 0; index < length; ++index) {
++        unsigned char c = key[index];
++        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++              (c >= '0' && c <= '9') || c == '_' || c == '-'))
++            return 0;
++    }
++    return 1;
++}
++
++static int valid_unknown_value(const uint8_t *begin, const uint8_t *end)
++{
++    for (const uint8_t *p = begin; p < end; ++p) {
++        if (*p < 0x20u || *p == 0x7fu)
++            return 0;
++    }
++    return 1;
++}
++
+ static int parse_field(PwAppProfile *profile, uint32_t *fields,
+                        const uint8_t *key, size_t key_length,
+-                       const uint8_t *value, const uint8_t *value_end)
++                       const uint8_t *value, const uint8_t *value_end,
++                       int compat, uint32_t *ignored)
+ {
+     uint32_t field;
+     int status;
+@@ -253,8 +276,15 @@ static int parse_field(PwAppProfile *profile, uint32_t *fields,
+     if (!field) field = MATCH_KEY("startup_command_id", FIELD_STARTUP_COMMAND);
+     if (!field) field = MATCH_KEY("dll_overrides", FIELD_DLL_OVERRIDES);
+ #undef MATCH_KEY
+-    if (!field)
+-        return PW_ERR_UNSUPPORTED;
++    if (!field) {
++        if (!compat)
++            return PW_ERR_UNSUPPORTED;
++        if (!valid_unknown_key(key, key_length) || !valid_unknown_value(value, value_end))
++            return PW_ERR_MALFORMED;
++        if (ignored)
++            ++*ignored;
++        return PW_OK;
++    }
+     if ((*fields & field) != 0u)
+         return PW_ERR_MALFORMED;
+ 
+@@ -337,11 +367,13 @@ static int parse_field(PwAppProfile *profile, uint32_t *fields,
+     return status;
+ }
+ 
+-int pw_app_profile_parse(const uint8_t *bytes, size_t length,
+-                         PwAppProfile *profile)
++static int parse_app_profile(const uint8_t *bytes, size_t length,
++                             PwAppProfile *profile, int compat,
++                             uint32_t *ignored_out)
+ {
+     PwAppProfile parsed;
+     uint32_t fields = 0u;
++    uint32_t ignored = 0u;
+     size_t cursor = 0u;
+     int in_application = 0;
+     int saw_application = 0;
+@@ -392,7 +424,8 @@ int pw_app_profile_parse(const uint8_t *bytes, size_t length,
+                 return PW_ERR_MALFORMED;
+             {
+                 int status = parse_field(&parsed, &fields, begin,
+-                                         (size_t)(key_end - begin), value, end);
++                                         (size_t)(key_end - begin), value, end,
++                                         compat, &ignored);
+                 if (status != PW_OK)
+                     return status;
+             }
+@@ -409,5 +442,19 @@ int pw_app_profile_parse(const uint8_t *bytes, size_t length,
+     if (parsed.graphics == PW_APP_GRAPHICS_ZINK && opengl32_override(parsed.dll_overrides, 'n') < 0)
+         return PW_ERR_MALFORMED;
+     *profile = parsed;
++    if (ignored_out)
++        *ignored_out = ignored;
+     return PW_OK;
+ }
++
++int pw_app_profile_parse(const uint8_t *bytes, size_t length,
++                         PwAppProfile *profile)
++{
++    return parse_app_profile(bytes, length, profile, 0, NULL);
++}
++
++int pw_app_profile_parse_compat(const uint8_t *bytes, size_t length,
++                                PwAppProfile *profile, uint32_t *ignored_out)
++{
++    return parse_app_profile(bytes, length, profile, 1, ignored_out);
++}
+diff --git a/src/pw_app_profile.h b/src/pw_app_profile.h
+index 2f59e3c..b979672 100644
+--- a/src/pw_app_profile.h
++++ b/src/pw_app_profile.h
+@@ -56,6 +56,11 @@ typedef struct PwAppProfile {
+  * are rejected so profile typos cannot silently launch with defaults. */
+ int pw_app_profile_parse(const uint8_t *bytes, size_t length,
+                          PwAppProfile *profile);
++/* Forward-compatible variant: skips unknown [application] keys written by a
++ * newer release (counting them in *ignored_out when non-NULL) while keeping
++ * all required fields, syntax checks, and known field validation strict. */
++int pw_app_profile_parse_compat(const uint8_t *bytes, size_t length,
++                                PwAppProfile *profile, uint32_t *ignored_out);
+ 
+ /* Return the per-game Wine overrides selected by this graphics mode.
+  * graphics = opengl (or zink) uses native opengl32 from the Mesa package;
+diff --git a/src/pw_game_profile.c b/src/pw_game_profile.c
+index 230741b..855497d 100644
+--- a/src/pw_game_profile.c
++++ b/src/pw_game_profile.c
+@@ -260,7 +260,8 @@ static int display_field(PwGameDisplay *display, uint32_t *seen, const uint8_t *
+     return PW_ERR_UNSUPPORTED;
+ }
+ 
+-enum { SECTION_NONE, SECTION_APPLICATION, SECTION_DISPLAY, SECTION_INPUT, SECTION_DEBUG, SECTION_RUNTIME };
++enum { SECTION_NONE, SECTION_APPLICATION, SECTION_DISPLAY, SECTION_INPUT, SECTION_DEBUG, SECTION_RUNTIME,
++       SECTION_UNKNOWN };
+ 
+ /* One line: its trimmed extent and where the next begins. */
+ static size_t next_line(const uint8_t *bytes, size_t length, size_t cursor,
+@@ -276,6 +277,24 @@ static size_t next_line(const uint8_t *bytes, size_t length, size_t cursor,
+     return cursor;
+ }
+ 
++static int valid_ident_token(const uint8_t *text, size_t length)
++{
++    if (!length) return 0;
++    for (size_t i = 0; i < length; i++) {
++        uint8_t c = text[i];
++        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++              (c >= '0' && c <= '9') || c == '_' || c == '-'))
++            return 0;
++    }
++    return 1;
++}
++
++static int valid_unknown_section(const uint8_t *begin, const uint8_t *end)
++{
++    if (end - begin < 3 || end[-1] != ']') return 0;
++    return valid_ident_token(begin + 1, (size_t)(end - begin - 2));
++}
++
+ static int section_of(const uint8_t *begin, const uint8_t *end)
+ {
+     if (end - begin < 3 || end[-1] != ']') return -1;
+@@ -350,10 +369,16 @@ static int debug_env_field(PwGameProfile *profile, const uint8_t *value, size_t
+ }
+ 
+ static int debug_field(PwGameProfile *profile, const uint8_t *key, size_t key_length,
+-                       const uint8_t *value, size_t value_length)
++                       const uint8_t *value, size_t value_length, int compat, uint32_t *ignored)
+ {
+     if (is(key, key_length, "env")) return debug_env_field(profile, value, value_length);
+-    if (!is(key, key_length, "winedebug")) return PW_ERR_MALFORMED;
++    if (!is(key, key_length, "winedebug")) {
++        if (compat && valid_ident_token(key, key_length)) {
++            if (ignored) ++*ignored;
++            return PW_OK;
++        }
++        return PW_ERR_MALFORMED;
++    }
+     if (!value_length || value_length >= sizeof(profile->winedebug) || profile->winedebug[0])
+         return PW_ERR_MALFORMED;
+     for (size_t i = 0; i < value_length; i++) {
+@@ -399,7 +424,8 @@ static int runtime_field(PwGameRuntime *runtime, uint32_t *seen, const uint8_t *
+ /* key = value lines of the display/input sections; application lines are
+  * left to pw_app_profile. */
+ static int parse_sections(const uint8_t *bytes, size_t length, PwGameProfile *profile,
+-                          PwGameInput *input_only, size_t *application_end)
++                          PwGameInput *input_only, size_t *application_end,
++                          int compat, uint32_t *ignored)
+ {
+     int section = SECTION_NONE;
+     uint32_t seen_sections = 0, display_seen = 0, runtime_seen = 0;
+@@ -413,7 +439,15 @@ static int parse_sections(const uint8_t *bytes, size_t length, PwGameProfile *pr
+         if (begin == end || *begin == ';' || *begin == '#') continue;
+         if (*begin == '[') {
+             int next = section_of(begin, end);
+-            if (next < 0 || (seen_sections & (1u << next))) return PW_ERR_MALFORMED;
++            if (next < 0) {
++                if (!compat || input_only || section == SECTION_NONE || !valid_unknown_section(begin, end))
++                    return PW_ERR_MALFORMED;
++                if (section == SECTION_APPLICATION && application_end) *application_end = line;
++                section = SECTION_UNKNOWN;
++                if (ignored) ++*ignored;
++                continue;
++            }
++            if (seen_sections & (1u << next)) return PW_ERR_MALFORMED;
+             if (input_only ? next != SECTION_INPUT :
+                 (section == SECTION_NONE) != (next == SECTION_APPLICATION))
+                 return PW_ERR_MALFORMED;
+@@ -431,9 +465,18 @@ static int parse_sections(const uint8_t *bytes, size_t length, PwGameProfile *pr
+         value = equals + 1;
+         trim(&value, &end);
+         if (begin == key_end) return PW_ERR_MALFORMED;
+-        int status = section == SECTION_DEBUG ?
+-            debug_field(profile, begin, (size_t)(key_end - begin), value, (size_t)(end - value)) :
+-            section == SECTION_RUNTIME ?
++        if (section == SECTION_UNKNOWN) {
++            if (!valid_ident_token(begin, (size_t)(key_end - begin))) return PW_ERR_MALFORMED;
++            if (ignored) ++*ignored;
++            continue;
++        }
++        if (section == SECTION_DEBUG) {
++            int status = debug_field(profile, begin, (size_t)(key_end - begin),
++                                     value, (size_t)(end - value), compat, ignored);
++            if (status != PW_OK) return status;
++            continue;
++        }
++        int status = section == SECTION_RUNTIME ?
+             runtime_field(&profile->runtime, &runtime_seen, begin, (size_t)(key_end - begin),
+                           value, (size_t)(end - value)) :
+             section == SECTION_DISPLAY ?
+@@ -441,6 +484,11 @@ static int parse_sections(const uint8_t *bytes, size_t length, PwGameProfile *pr
+                           value, (size_t)(end - value)) :
+             input_field(input_only ? input_only : &profile->input, begin,
+                         (size_t)(key_end - begin), value, (size_t)(end - value), !input_only);
++        if (status == PW_ERR_UNSUPPORTED && compat &&
++            valid_ident_token(begin, (size_t)(key_end - begin))) {
++            if (ignored) ++*ignored;
++            continue;
++        }
+         if (status != PW_OK) return status;
+     }
+     if (input_only ? !(seen_sections & (1u << SECTION_INPUT)) :
+@@ -529,10 +577,12 @@ void pw_game_input_init(PwGameInput *input)
+     for (size_t i = 0; i < PW_GAME_BUTTON_COUNT; i++) input->bindings[i].mask = buttons[i].mask;
+ }
+ 
+-int pw_game_profile_parse(const uint8_t *bytes, size_t length, PwGameProfile *profile)
++static int parse_game_profile(const uint8_t *bytes, size_t length, PwGameProfile *profile,
++                              int compat, uint32_t *ignored_out)
+ {
+     PwGameProfile parsed;
+     size_t application_end = length;
++    uint32_t ignored = 0u, app_ignored = 0u;
+     int status;
+ 
+     if (!bytes || !profile || !length) return PW_ERR_PRECONDITION;
+@@ -543,9 +593,13 @@ int pw_game_profile_parse(const uint8_t *bytes, size_t length, PwGameProfile *pr
+     parsed.display.show_fps = 1;        /* on unless the profile says false */
+     parsed.display.toasts = 1;          /* on unless the profile says false */
+     parsed.display.refresh = 60;
+-    if ((status = parse_sections(bytes, length, &parsed, NULL, &application_end)) != PW_OK)
++    if ((status = parse_sections(bytes, length, &parsed, NULL, &application_end,
++                                 compat, &ignored)) != PW_OK)
+         return status;
+-    if ((status = pw_app_profile_parse(bytes, application_end, &parsed.app)) != PW_OK)
++    status = compat
++        ? pw_app_profile_parse_compat(bytes, application_end, &parsed.app, &app_ignored)
++        : pw_app_profile_parse(bytes, application_end, &parsed.app);
++    if (status != PW_OK)
+         return status;
+     /* show_fps and menu set the HUD variable themselves (pw_game_graphics_env). */
+     for (size_t i = 0; (parsed.display.show_fps || parsed.display.menu) && i < parsed.debug_env_count; i++)
+@@ -555,9 +609,21 @@ int pw_game_profile_parse(const uint8_t *bytes, size_t length, PwGameProfile *pr
+     for (size_t i = 0; parsed.display.framegen && i < parsed.debug_env_count; i++)
+         if (!strncmp(parsed.debug_env[i].name, "PW_FRAMEGEN", 11)) return PW_ERR_UNSUPPORTED;
+     *profile = parsed;
++    if (ignored_out) *ignored_out = ignored + app_ignored;
+     return PW_OK;
+ }
+ 
++int pw_game_profile_parse(const uint8_t *bytes, size_t length, PwGameProfile *profile)
++{
++    return parse_game_profile(bytes, length, profile, 0, NULL);
++}
++
++int pw_game_profile_parse_compat(const uint8_t *bytes, size_t length,
++                                 PwGameProfile *profile, uint32_t *ignored_out)
++{
++    return parse_game_profile(bytes, length, profile, 1, ignored_out);
++}
++
+ int pw_game_input_parse(const uint8_t *bytes, size_t length, PwGameInput *input)
+ {
+     PwGameProfile unused;
+@@ -569,7 +635,8 @@ int pw_game_input_parse(const uint8_t *bytes, size_t length, PwGameInput *input)
+     memset(&unused, 0, sizeof(unused));
+     pw_game_input_init(&parsed);
+     parsed.mouse_speed = 0;
+-    if ((status = parse_sections(bytes, length, &unused, &parsed, NULL)) != PW_OK) return status;
++    if ((status = parse_sections(bytes, length, &unused, &parsed, NULL, 0, NULL)) != PW_OK)
++        return status;
+     pw_game_input_overlay(input, &parsed);
+     return PW_OK;
+ }
+diff --git a/src/pw_game_profile.h b/src/pw_game_profile.h
+index bfb18a9..eb8bef6 100644
+--- a/src/pw_game_profile.h
++++ b/src/pw_game_profile.h
+@@ -180,6 +180,14 @@ typedef struct PwGameProfile {
+  * [input], [debug] and [runtime] are optional, once each. PW_OK or a
+  * PW_ERR_* status. */
+ int pw_game_profile_parse(const uint8_t *bytes, size_t length, PwGameProfile *profile);
++/* Forward-compatible profile parser for loading persisted profiles across
++ * downgrades: skips syntactically valid unknown sections (after [application]),
++ * unknown optional keys, and unrecognized enum values for known optional keys,
++ * leaving defaults and counting skipped items in *ignored_out when non-NULL.
++ * Structural errors, required [application] fields, duplicate known keys, and
++ * [debug] env safety rules are still strictly enforced. */
++int pw_game_profile_parse_compat(const uint8_t *bytes, size_t length,
++                                 PwGameProfile *profile, uint32_t *ignored_out);
+ /* Update or insert `key = value` inside `[section]` of an INI-style profile
+  * buffer, preserving all other sections, keys and comments. Returns PW_OK or
+  * PW_ERR_LIMIT if `out_capacity` is too small. */
+diff --git a/tests/test_pw_app_profile.c b/tests/test_pw_app_profile.c
+index 9da5ace..04e507d 100644
+--- a/tests/test_pw_app_profile.c
++++ b/tests/test_pw_app_profile.c
+@@ -51,9 +51,49 @@ static void test_zink(void)
+     assert(pw_app_profile_effective_dll_overrides(&p, out, 10) == PW_ERR_LIMIT && !strcmp(out, "unchanged"));
+ }
+ 
++static void test_compat(void)
++{
++    PwAppProfile p;
++    uint32_t ignored = 99u;
++    const char *future =
++        "[application]\n"
++        "id = trinityxsx-library\n"
++        "name = TrinityXSX\n"
++        "executable = C:\\XCL\\xcl-library.exe\n"
++        "working_directory = C:\\XCL\n"
++        "prefix = default\n"
++        "runtime = wine-wow64\n"
++        "architecture = pe64\n"
++        "graphics = dxvk\n"
++        "store_channel = stable\n"
++        "future-flag = 1\n";
++
++    assert(parse_text(future, &p) == PW_ERR_UNSUPPORTED);
++    assert(pw_app_profile_parse_compat((const uint8_t *)future, strlen(future),
++                                       &p, &ignored) == PW_OK);
++    assert(ignored == 2u && strcmp(p.id, "trinityxsx-library") == 0 &&
++           p.architecture == PW_APP_ARCH_PE64 && p.graphics == PW_APP_GRAPHICS_DXVK);
++
++    /* Known critical fields and required fields remain strictly enforced. */
++    const char *bad_arch =
++        "[application]\nid=a\nname=A\nexecutable=C:\\a.exe\nworking_directory=C:\\\n"
++        "prefix=default\nruntime=wine\narchitecture=arm64\ngraphics=dxvk\n";
++    assert(pw_app_profile_parse_compat((const uint8_t *)bad_arch, strlen(bad_arch),
++                                       &p, &ignored) == PW_ERR_UNSUPPORTED);
++    const char *bad_key =
++        "[application]\nid=a\nname=A\nexecutable=C:\\a.exe\nworking_directory=C:\\\n"
++        "prefix=default\nruntime=wine\narchitecture=pe64\ngraphics=dxvk\nbad key=1\n";
++    assert(pw_app_profile_parse_compat((const uint8_t *)bad_key, strlen(bad_key),
++                                       &p, &ignored) == PW_ERR_MALFORMED);
++    const char *missing_req = "[application]\nid=a\nfuture_key=1\n";
++    assert(pw_app_profile_parse_compat((const uint8_t *)missing_req, strlen(missing_req),
++                                       &p, &ignored) == PW_ERR_MALFORMED);
++}
++
+ int main(void)
+ {
+     test_zink();
++    test_compat();
+     PwAppProfile profile;
+     PwAppProfile before;
+     char effective_overrides[PW_APP_DLL_OVERRIDES_CAPACITY + sizeof(";opengl32=n")];
+diff --git a/tests/test_pw_game_profile.c b/tests/test_pw_game_profile.c
+index 7b8fe11..e7ab491 100644
+--- a/tests/test_pw_game_profile.c
++++ b/tests/test_pw_game_profile.c
+@@ -611,6 +611,86 @@ static void test_debug_env(void)
+            PW_GAME_CPU_ENV_MAX + PW_GAME_CLOCK_ENV_MAX + PW_GAME_DEBUG_ENV_MAX <= PW_WINE_START_MAX_ENV);
+ }
+ 
++static int parse_compat(const char *text, PwGameProfile *profile, uint32_t *ignored)
++{
++    return pw_game_profile_parse_compat((const uint8_t *)text, strlen(text), profile, ignored);
++}
++
++/* Forward compatibility for downgrades: profiles written by a newer release
++ * (with future sections, keys, or enum values) still parse with defaults for
++ * unknown options while preserving all known settings and strict safety rules. */
++static void test_compat(void)
++{
++    PwGameProfile p;
++    uint32_t ignored = 0u;
++
++    /* Newer keys/values across every section plus a brand-new section. */
++    const char *future =
++        APP "future_app_meta = v2\n"
++        "[audio]\n"
++        "spatial = true\n"
++        "volume = 85\n"
++        "[display]\n"
++        "desktop = 1920x1080\n"
++        "show_fps = false\n"
++        "toasts = false\n"
++        "hdr_mode = scrgb\n"
++        "scaling = sharp_future\n"
++        "[input]\n"
++        "mode = xinput\n"
++        "remote = future_transport\n"
++        "haptics = strong\n"
++        "[runtime]\n"
++        "thread_scheduling = true\n"
++        "future_sched = adaptive\n"
++        "cpu = future_jit\n"
++        "[debug]\n"
++        "winedebug = err+all\n"
++        "env = DXVK_LOG_PATH=C:/XCL\n"
++        "future_trace = ring\n";
++
++    assert(parse(future, &p) != PW_OK);
++    assert(parse_compat(future, &p, &ignored) == PW_OK);
++    /* 1 app key + [audio] header + 2 audio keys + 2 display + 2 input + 2 runtime + 1 debug = 11 */
++    assert(ignored == 11u);
++    assert(!strcmp(p.app.id, "pinball"));
++    assert(p.display.width == 1920 && p.display.height == 1080);
++    assert(p.display.show_fps == 0 && p.display.toasts == 0);
++    assert(p.display.scaling == PW_GAME_SCALING_FIT);
++    assert(p.input.mode == PW_GAME_INPUT_XINPUT && p.input.remote == PW_GAME_REMOTE_OFF);
++    assert(p.runtime.thread_scheduling == 1 && p.runtime.cpu == PW_GAME_CPU_DEFAULT);
++    assert(!strcmp(p.winedebug, "err+all") && p.debug_env_count == 1 &&
++           !strcmp(p.debug_env[0].name, "DXVK_LOG_PATH"));
++
++    /* Clean current profile reports 0 ignored. */
++    assert(parse_compat(APP "[display]\ntoasts = true\n[input]\nremote = both\n", &p, &ignored) == PW_OK);
++    assert(ignored == 0u && p.display.toasts == 1 && p.input.remote == PW_GAME_REMOTE_BOTH);
++
++    /* Structural, duplicate, and [debug] env safety checks stay strictly enforced. */
++    static const char *const still_bad[] = {
++        "[audio]\nvolume = 80\n" APP,                           /* application must come first */
++        APP "[display\n",                                       /* unclosed section */
++        APP "[]\n",                                             /* empty section */
++        APP "[bad section]\nx = 1\n",                           /* invalid section name */
++        APP "[audio]\nnot_a_kv_line\n",                         /* missing '=' in unknown section */
++        APP "[display]\nshow_fps = true\nshow_fps = false\n",   /* duplicate known key */
++        APP "[display]\ndesktop = 100x100\n",                   /* malformed desktop */
++        APP "[display]\n[display]\n",                           /* duplicate known section */
++        APP "[debug]\nenv = LD_PRELOAD=/x\n",                   /* forbidden env family */
++        APP "[debug]\nenv = PW_VK_BATCH=0\n",                   /* title-owned env */
++        APP "[display]\nshow_fps = true\n[debug]\nenv = DXVK_HUD=full\n", /* HUD conflict */
++        APP "[debug]\nwinedebug = $HOME\n",                     /* unsafe winedebug */
++        APP "[input]\nmouse_speed = 0\n",                       /* malformed speed */
++        "[application]\nid = only_id\n",                        /* missing required [application] fields */
++    };
++    for (size_t i = 0; i < sizeof(still_bad) / sizeof(still_bad[0]); i++) {
++        if (parse_compat(still_bad[i], &p, &ignored) == PW_OK) {
++            fprintf(stderr, "compat unexpectedly accepted profile %zu\n", i);
++            assert(0);
++        }
++    }
++}
++
+ int main(void)
+ {
+     test_graphics_env();
+@@ -622,6 +702,7 @@ int main(void)
+     test_refusals();
+     test_presets();
+     test_default_mode();
++    test_compat();
+     printf("game profile passed: application plus display and input, every binding kind, "
+            "runtime settings and their environment, the CPU backend choice, debug env variables, refusals, shared presets overridden by the profile\n");
+     return 0;
+diff --git a/tests/test_pw_wine_library.c b/tests/test_pw_wine_library.c
+index a871bbc..d4fa6c0 100644
+--- a/tests/test_pw_wine_library.c
++++ b/tests/test_pw_wine_library.c
+@@ -44,6 +44,10 @@ static void test_load(void)
+                "player2 = pinball-p2\n");
+     write_file("profiles/solitaire.profile", APP("solitaire", "Solitaire")
+                "[input]\nmouse = right_stick\nr2 = mouse_left\npreset = missing\n");
++    write_file("profiles/future.profile", APP("future", "Future")
++               "[audio]\nspatial = true\n"
++               "[display]\ndesktop = 1280x720\nshow_fps = false\nfuture_opt = true\n"
++               "[input]\nremote = future_mode\n");
+     write_file("profiles/broken.profile", "[application]\nid = broken\n");
+     write_file("profiles/Upper.profile", APP("upper", "Upper"));
+     write_file("profiles/notes.txt", "not a profile");
+@@ -51,10 +55,17 @@ static void test_load(void)
+     write_file("input/pinball-p2.input", "[input]\nmode = xinput\nmouse = left_stick\ncross = s\nr2 = mouse_left\n");
+ 
+     assert(pw_wine_library_load(&library, root) == PW_OK);
+-    assert(library.listed_by == PW_WINE_LIBRARY_SCANNED && library.count == 3 && !library.scan_error);
++    assert(library.listed_by == PW_WINE_LIBRARY_SCANNED && library.count == 4 && !library.scan_error);
+     assert(!strcmp(library.entries[0].file, "broken.profile") && library.entries[0].status != PW_OK);
+-    assert(!strcmp(library.entries[1].file, "pinball.profile") && library.entries[1].status == PW_OK);
+-    assert(!strcmp(library.entries[2].file, "solitaire.profile") && library.entries[2].status == PW_OK);
++    assert(!strcmp(library.entries[1].file, "future.profile") && library.entries[1].status == PW_OK &&
++           library.entries[1].ignored == 4u);
++    assert(!strcmp(library.entries[2].file, "pinball.profile") && library.entries[2].status == PW_OK &&
++           library.entries[2].ignored == 0u);
++    assert(!strcmp(library.entries[3].file, "solitaire.profile") && library.entries[3].status == PW_OK);
++
++    const PwGameProfile *future = pw_wine_library_find(&library, "future");
++    assert(future && future->display.width == 1280 && future->display.height == 720 &&
++           future->display.show_fps == 0 && future->input.remote == PW_GAME_REMOTE_OFF);
+ 
+     const PwGameProfile *pinball = pw_wine_library_find(&library, "pinball");
+     assert(pinball && pinball->display.width == 800 && !strcmp(pinball->input.preset, "pinball"));
+@@ -89,9 +100,9 @@ static void test_load(void)
+         write_file("profiles/zbig.profile", big);
+         write_file("input/big.input", big);
+         write_file("profiles/zbigpreset.profile", APP("bigpreset", "Big") "[input]\npreset = big\n");
+-        assert(pw_wine_library_load(&library, root) == PW_OK && library.count == 5);
+-        assert(library.entries[3].status == PW_ERR_LIMIT);
+-        assert(pw_wine_library_input(&library.entries[4].profile, root, &input) == PW_ERR_LIMIT);
++        assert(pw_wine_library_load(&library, root) == PW_OK && library.count == 6);
++        assert(library.entries[4].status == PW_ERR_LIMIT);
++        assert(pw_wine_library_input(&library.entries[5].profile, root, &input) == PW_ERR_LIMIT);
+     }
+ 
+     /* An unlistable directory falls back to its index. */
+-- 
+2.48.1.windows.1
+

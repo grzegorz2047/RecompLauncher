@@ -1,0 +1,5 @@
+.work/
+launcher/target/
+__pycache__/
+*.pyc
+dist/

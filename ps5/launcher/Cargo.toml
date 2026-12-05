@@ -1,0 +1,44 @@
+[package]
+name = "recomp-launcher-ps5"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Single-process Win64 TV launcher for RecompLauncher on PS5 (prospero-win / PPSA83603)"
+publish = false
+
+[[bin]]
+name = "recomp-launcher-ps5"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-webpki-roots", "gzip"] }
+sha2 = "0.10"
+crc32fast = "1"
+hex = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate", "bzip2", "zstd"] }
+sevenz-rust = "0.6"
+flate2 = "1"
+tar = "0.4"
+zstd = "0.13"
+lzma-rs = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "webp"] }
+qrcode = { version = "0.14", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = false
+
+[workspace]

@@ -1,0 +1,47 @@
+From 9d589255a27a916bc48f7f06195d88dd61780208 Mon Sep 17 00:00:00 2001
+From: TrinityXSX <trinityxsx@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 00:52:09 +0100
+Subject: [PATCH] Support D/E/F storage drives in pw_wine_launch_host_dir
+
+---
+ src/pw_wine_launch.c        | 3 +++
+ tests/test_pw_wine_launch.c | 9 ++++++++-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/pw_wine_launch.c b/src/pw_wine_launch.c
+index 58e7474..e5d6d2b 100644
+--- a/src/pw_wine_launch.c
++++ b/src/pw_wine_launch.c
+@@ -132,6 +132,9 @@ int pw_wine_launch_host_dir(const char *prefix, const char *windows_path, char *
+         windows_path[1] != ':' || windows_path[2] != '\\')
+         return -1;
+     if (windows_path[0] == 'C' || windows_path[0] == 'c') base = "/drive_c";
++    else if (windows_path[0] == 'D' || windows_path[0] == 'd') { base = "/mnt/ext1"; prefix = ""; }
++    else if (windows_path[0] == 'E' || windows_path[0] == 'e') { base = "/mnt/usb0"; prefix = ""; }
++    else if (windows_path[0] == 'F' || windows_path[0] == 'f') { base = "/data"; prefix = ""; }
+     else if (windows_path[0] == 'Z' || windows_path[0] == 'z') base = prefix = "";
+     else return -1;
+     if (strlen(prefix) + strlen(base) >= size) return -1;
+diff --git a/tests/test_pw_wine_launch.c b/tests/test_pw_wine_launch.c
+index 884b816..a4390fb 100644
+--- a/tests/test_pw_wine_launch.c
++++ b/tests/test_pw_wine_launch.c
+@@ -143,7 +143,14 @@ static void test_host_dir(void)
+     assert(pw_wine_launch_host_dir("/p", "C:\\", out, sizeof(out)) == 0 && !strcmp(out, "/p/drive_c"));
+     assert(pw_wine_launch_host_dir("/p", "Z:\\", out, sizeof(out)) == 0 && !strcmp(out, "/"));
+     assert(pw_wine_launch_host_dir("/p", "z:\\tmp\\x", out, sizeof(out)) == 0 && !strcmp(out, "/tmp/x"));
+-    assert(pw_wine_launch_host_dir("/p", "D:\\Games", out, sizeof(out)) == -1);        /* no such drive */
++    assert(pw_wine_launch_host_dir("/p", "D:\\Games\\Demo\\", out, sizeof(out)) == 0 &&
++           !strcmp(out, "/mnt/ext1/Games/Demo"));
++    assert(pw_wine_launch_host_dir("/p", "d:\\", out, sizeof(out)) == 0 && !strcmp(out, "/mnt/ext1"));
++    assert(pw_wine_launch_host_dir("/p", "E:\\usb\\pkg", out, sizeof(out)) == 0 &&
++           !strcmp(out, "/mnt/usb0/usb/pkg"));
++    assert(pw_wine_launch_host_dir("/p", "F:\\homebrew", out, sizeof(out)) == 0 &&
++           !strcmp(out, "/data/homebrew"));
++    assert(pw_wine_launch_host_dir("/p", "Q:\\Games", out, sizeof(out)) == -1);        /* no such drive */
+     assert(pw_wine_launch_host_dir("/p", "C:", out, sizeof(out)) == -1);
+     assert(pw_wine_launch_host_dir("/data/pw/prefix", "C:\\x", small, sizeof(small)) == -1);
+     assert(pw_wine_launch_host_dir("/p", "C:\\a_long_directory", small, sizeof(small)) == -1);
+-- 
+2.48.1.windows.1
+

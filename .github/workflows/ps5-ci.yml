@@ -1,0 +1,227 @@
+name: PS5 CI (PPSA83603)
+
+on:
+  push:
+    paths:
+      - 'ps5/**'
+      - 'sce_sys/**'
+      - '.github/workflows/ps5-ci.yml'
+      - '.github/workflows/ps5-release.yml'
+  pull_request:
+    paths:
+      - 'ps5/**'
+      - 'sce_sys/**'
+      - '.github/workflows/ps5-ci.yml'
+      - '.github/workflows/ps5-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ps5-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-checks:
+    name: Host tests & prospero-win patches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Python standalone, release guard & shell syntax checks
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD/ps5" python3 -m unittest discover -s ps5/standalone -p "test_*.py" -v
+          PYTHONPATH="$PWD/ps5/tools" python3 -m unittest discover -s ps5/tools -p "test_*.py" -v
+          bash -n ps5/tools/build-standalone-ffpkg.sh
+          bash -n ps5/tools/setup-vkd3d.sh
+
+      - name: Verify ps5/patches/prospero-win apply cleanly & pass C unit tests
+        run: |
+          set -euo pipefail
+          . ./ps5/pins.env
+          tmp=$(mktemp -d)
+          git init -q "$tmp/pw"
+          git -C "$tmp/pw" fetch -q --depth 1 "$PROSPERO_WIN_REPO" "$PROSPERO_WIN_REV"
+          git -C "$tmp/pw" checkout -q FETCH_HEAD
+          for p in ps5/patches/prospero-win/*.patch; do
+            echo "Applying $p"
+            git -C "$tmp/pw" apply --whitespace=nowarn "$PWD/$p"
+          done
+          (cd "$tmp/pw" && for t in \
+               "tests/test_pw_netinput.c src/pw_netinput.c" \
+               "tests/test_pw_webinput.c src/pw_webinput.c src/pw_webinput_page.c src/pw_netinput.c" \
+               "-DPW_NETINPUT_PS5_HOST_TEST tests/test_pw_netinput_ps5.c native/pw_netinput_ps5.c src/pw_netinput.c" \
+               "tests/test_pw_app_profile.c src/pw_app_profile.c" \
+               "tests/test_pw_game_profile.c src/pw_game_profile.c src/pw_app_profile.c" \
+               "-D_DEFAULT_SOURCE tests/test_pw_wine_library.c native/pw_wine_library.c src/pw_game_profile.c src/pw_app_profile.c src/pw_profile_catalog.c" \
+               "tests/test_pw_game_menu.c src/pw_game_menu.c" \
+               "tests/test_pw_spinner.c src/pw_spinner.c" \
+               "tests/test_pw_launcher_render.c src/pw_launcher_render.c" \
+               "tests/test_pw_toast.c src/pw_toast.c"; do
+             cc -std=c11 -O1 -Wall -Wextra -Werror $t -o test && ./test
+          done)
+          rm -rf "$tmp"
+
+  launcher-win64:
+    name: Build & test recomp-launcher-ps5.exe (Win64)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust (stable, MSVC)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ps5/launcher -> target
+
+      - name: Test & build release binary
+        working-directory: ps5/launcher
+        run: |
+          cargo test --release
+          cargo build --release
+          ./target/release/recomp-launcher-ps5.exe --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recomp-launcher-ps5
+          path: ps5/launcher/target/release/recomp-launcher-ps5.exe
+          if-no-files-found: error
+
+  vkd3d-proton:
+    name: Build vkd3d-proton (MSYS2 UCRT64)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore cached vkd3d-proton runtime
+        id: out
+        uses: actions/cache@v4
+        with:
+          path: out/vkd3d-runtime
+          key: rl-vkd3d-v1-${{ hashFiles('ps5/pins.env', 'ps5/tools/setup-vkd3d.sh') }}
+
+      - name: Toolchain (MSYS2 UCRT64)
+        if: steps.out.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          cache: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-glslang
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-tools
+
+      - name: Fetch & build vkd3d-proton
+        if: steps.out.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          bash ps5/tools/setup-vkd3d.sh vkd3d-proton
+          cd vkd3d-proton
+          meson setup build-ndebug --buildtype release -Db_ndebug=true --strip
+          ninja -C build-ndebug
+
+      - name: Stage vkd3d-runtime directory
+        if: steps.out.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p out/vkd3d-runtime/licenses
+          cp vkd3d-proton/build-ndebug/libs/d3d12/d3d12.dll out/vkd3d-runtime/
+          cp vkd3d-proton/build-ndebug/libs/d3d12core/d3d12core.dll out/vkd3d-runtime/
+          cp vkd3d-proton/LICENSE out/vkd3d-runtime/licenses/vkd3d-proton-LICENSE.txt
+          cp vkd3d-proton/COPYING out/vkd3d-runtime/licenses/vkd3d-proton-COPYING.txt
+          cp vkd3d-proton/subprojects/dxil-spirv/LICENSE.MIT out/vkd3d-runtime/licenses/dxil-spirv-LICENSE.MIT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vkd3d-runtime
+          path: out/vkd3d-runtime/
+          if-no-files-found: error
+
+  ps5-package:
+    name: Build PS5 PPSA83603.zip & PPSA83603.ffpkg
+    needs: [host-checks, launcher-win64, vkd3d-proton]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install PS5 cross-build & Wine prefix toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 \
+            mingw-w64 bison flex pkg-config zlib1g-dev \
+            wine64 wine zip unzip xz-utils
+
+      - name: Restore cached PS5 Wine PRXs & prefix seed
+        uses: actions/cache@v4
+        with:
+          path: ps5/.work/wine-cache
+          key: rl-wine-cache-v1-${{ hashFiles('ps5/pins.env', 'ps5/patches/prospero-win/0002-*', 'ps5/patches/prospero-win/0003-*', 'ps5/patches/prospero-win/0004-*', 'ps5/patches/prospero-win/0011-*', 'ps5/patches/prospero-win/0014-*', 'ps5/patches/prospero-win/0017-*', 'ps5/patches/prospero-win/0018-*', 'ps5/patches/prospero-win/0019-*', 'ps5/patches/prospero-win/0020-*', 'ps5/patches/prospero-win/0023-*', 'ps5/standalone/native/build_prefix_seed.py') }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: recomp-launcher-ps5
+          path: dl/launcher
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vkd3d-runtime
+          path: dl/vkd3d-runtime
+
+      - name: Build & verify PPSA83603.zip and PPSA83603.ffpkg
+        run: |
+          set -euo pipefail
+          CONTENT_VERSION=$(python3 -c 'import json; print(json.load(open("sce_sys/param.json"))["contentVersion"])')
+          bash ps5/tools/build-standalone-ffpkg.sh \
+            --vkd3d-runtime dl/vkd3d-runtime \
+            --library-exe dl/launcher/recomp-launcher-ps5.exe \
+            --content-version "$CONTENT_VERSION" \
+            --wine-cache ps5/.work/wine-cache \
+            --output dist/PPSA83603.ffpkg \
+            --zip-output dist/PPSA83603.zip
+          python3 -I ps5/tools/release_guard.py check-zip-sce-sys \
+            --zip dist/PPSA83603.zip \
+            --sce-sys sce_sys
+          (cd dist && zip -6 PPSA83603.ffpkg.zip PPSA83603.ffpkg)
+          rm -f dist/PPSA83603.ffpkg
+          sha256sum dist/* | tee dist/SHA256SUMS.txt
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5-PPSA83603-package
+          path: |
+            dist/PPSA83603.zip
+            dist/PPSA83603.ffpkg.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
