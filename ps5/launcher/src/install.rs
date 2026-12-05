@@ -409,6 +409,43 @@ pub fn extract_archive_with_progress(
     } else if name.ends_with(".7z") {
         sevenz_rust::decompress_file(archive, dest)
             .map_err(|e| format!("7z extraction failed: {e}"))
+    } else if name.ends_with(".rar") {
+        let mut ar = unrar::Archive::new(archive)
+            .open_for_processing()
+            .map_err(|e| format!("Open RAR failed: {e}"))?;
+        let mut count = 0usize;
+        let mut last_ui = Instant::now();
+        while let Some(header) = ar.read_header().map_err(|e| format!("RAR header error: {e}"))? {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("Cancelled by user".into());
+            }
+            let is_dir = header.entry().is_directory();
+            let entry_path = header.entry().filename.clone();
+            if is_dir {
+                if let Ok(target) = safe_join(dest, &entry_path) {
+                    let _ = fs::create_dir_all(&target);
+                }
+                ar = header.skip().map_err(|e| format!("RAR skip failed: {e}"))?;
+            } else {
+                let target = safe_join(dest, &entry_path)?;
+                if let Some(p) = target.parent() {
+                    fs::create_dir_all(p).map_err(|e| format!("Mkdir failed: {e}"))?;
+                }
+                ar = header
+                    .extract_to(&target)
+                    .map_err(|e| format!("Extract RAR entry failed: {e}"))?;
+                count += 1;
+                if let Some(st_arc) = state {
+                    if last_ui.elapsed() >= Duration::from_millis(120) {
+                        last_ui = Instant::now();
+                        if let Ok(mut st) = st_arc.lock() {
+                            st.stage = format!("Extracting RAR ({count} files)...");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         let f = File::open(archive).map_err(|e| format!("Open tar.gz failed: {e}"))?;
         unpack_tar_safely(GzDecoder::new(BufReader::with_capacity(256 * 1024, f)), dest, state, cancel, &mut copy_buf)

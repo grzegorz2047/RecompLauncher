@@ -19,6 +19,7 @@ crc32fast = "1"
 hex = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate", "bzip2", "zstd"] }
 sevenz-rust = "0.6"
+unrar = "0.5"
 flate2 = "1"
 tar = "0.4"
 zstd = "0.13"

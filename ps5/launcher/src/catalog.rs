@@ -698,6 +698,7 @@ pub fn archive_kind(name: &str) -> Option<&'static str> {
         (".tzst", "tar.zst"),
         (".zip", "zip"),
         (".7z", "7z"),
+        (".rar", "rar"),
         (".exe", "exe"),
     ] {
         if n.ends_with(end) {
@@ -750,7 +751,7 @@ fn score_windows_asset(name: &str) -> Option<i32> {
     }
     match kind {
         "zip" => score += 20,
-        "7z" => score += 16,
+        "7z" | "rar" => score += 16,
         "tar.gz" | "tar.xz" | "tar.zst" => score += 12,
         "exe" => score += 6,
         _ => {}
