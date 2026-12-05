@@ -454,9 +454,16 @@ pub fn request_app_restart() -> io::Result<()> {
     fs::write(root.join("restart.flag"), "1\n")
 }
 
+#[derive(Debug, Clone)]
+pub struct LastExitReport {
+    pub game: String,
+    pub duration_s: String,
+    pub log_error: String,
+}
+
 /// Reads and deletes `last_exit.txt` left by `pw_runner.bin` when a launched recomp exits within 10s,
-/// enriching the banner with any clear error line found in the latest `session-*.log`.
-pub fn take_last_exit_banner() -> Option<String> {
+/// enriching the report with any clear error line found in the latest `session-*.log`.
+pub fn take_last_exit_report() -> Option<LastExitReport> {
     let path = storage_root_dir().join("last_exit.txt");
     let raw = fs::read_to_string(&path).ok()?;
     let _ = fs::remove_file(&path);
@@ -474,13 +481,12 @@ pub fn take_last_exit_banner() -> Option<String> {
     if game.is_empty() {
         return None;
     }
-    if let Some(hint) = read_latest_session_error_hint() {
-        Some(format!("{game} exited after {duration}s: {hint}"))
-    } else {
-        Some(format!(
-            "{game} exited after {duration}s. Open Setup Wizard / Game Options (Triangle) or try another Graphics API."
-        ))
-    }
+    let log_error = read_latest_session_error_hint().unwrap_or_default();
+    Some(LastExitReport {
+        game,
+        duration_s: duration,
+        log_error,
+    })
 }
 
 /// Inspect the newest `logs/session-*.log` for a concise, human-readable root-cause hint.
@@ -510,8 +516,22 @@ pub fn read_latest_session_error_hint() -> Option<String> {
         if low.contains("needs building") {
             return Some("This title needs to be compiled on PC first (ps2x_build).".into());
         }
+        if let Some((_, msg)) = t.split_once("WINESERVER ") {
+            let m = msg.trim();
+            let ml = m.to_ascii_lowercase();
+            if ml.starts_with("fatal")
+                || ml.contains("fatal:")
+                || ml.contains("[error]")
+                || ml.contains("missing or unreadable")
+                || ml.contains("failed to initialize")
+                || ml.contains("cannot open")
+            {
+                let short: String = m.chars().take(160).collect();
+                return Some(short);
+            }
+        }
         if low.contains("module not found") || low.contains("import_dll") {
-            let short: String = t.chars().take(120).collect();
+            let short: String = t.chars().take(160).collect();
             return Some(format!("Missing DLL: {short}"));
         }
         if let Some((_, msg)) = t.split_once("STDOUT ") {
@@ -520,16 +540,17 @@ pub fn read_latest_session_error_hint() -> Option<String> {
             if !m.is_empty()
                 && (ml.contains("required")
                     || ml.contains("error")
+                    || ml.contains("fatal")
                     || ml.contains("failed")
                     || ml.contains("missing")
                     || ml.contains("not found"))
             {
-                let short: String = m.chars().take(120).collect();
+                let short: String = m.chars().take(160).collect();
                 return Some(short);
             }
         }
         if low.contains("cannot find") || low.contains("failed to open") || low.contains("rom not found") {
-            let short: String = t.chars().take(120).collect();
+            let short: String = t.chars().take(160).collect();
             return Some(short);
         }
     }

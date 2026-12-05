@@ -518,7 +518,7 @@ pub struct DetectedCatalogMatch {
     pub matched_keys: Option<PathBuf>,
     pub score: i32,
     pub reason: String,
-    pub ps5_ready: bool,
+    pub compat: Ps5Compat,
 }
 
 fn default_copy_scan_roots(extra_roots: &[String]) -> Vec<PathBuf> {
@@ -955,11 +955,12 @@ pub fn match_catalog_to_local_copies(
                         0
                     };
                     score = 120 + exact_plat_bonus + (overlap as i32 * 6);
-                    reason = format!(
-                        "{} Match (.{})",
-                        if copy.platform_hint.is_empty() { "File" } else { &copy.platform_hint.to_ascii_uppercase() },
-                        copy.ext
-                    );
+                    let plat_tag = if copy.platform_hint.is_empty() {
+                        "File".to_owned()
+                    } else {
+                        copy.platform_hint.to_ascii_uppercase()
+                    };
+                    reason = format!("{plat_tag} Match (.{})", copy.ext);
                 }
             }
 
@@ -972,7 +973,7 @@ pub fn match_catalog_to_local_copies(
         }
 
         if let Some((score, copy, reason)) = best {
-            let ps5_ready = app.ps5_compat() == Ps5Compat::Ps5Ready;
+            let compat = app.ps5_compat();
             let matched_keys = if copy.platform_hint == "switch" || app.origin.to_ascii_lowercase().contains("switch") {
                 index.prod_keys.clone()
             } else {
@@ -985,14 +986,19 @@ pub fn match_catalog_to_local_copies(
                 matched_keys,
                 score,
                 reason,
-                ps5_ready,
+                compat,
             });
         }
     }
 
     matches.sort_by(|a, b| {
-        b.ps5_ready
-            .cmp(&a.ps5_ready)
+        let rank = |c: Ps5Compat| match c {
+            Ps5Compat::VerifiedPs5 => 0,
+            Ps5Compat::Unverified => 1,
+            Ps5Compat::NeedsPcSetup => 2,
+        };
+        rank(a.compat)
+            .cmp(&rank(b.compat))
             .then_with(|| b.score.cmp(&a.score))
             .then_with(|| catalog[b.app_idx].downloads.cmp(&catalog[a.app_idx].downloads))
     });

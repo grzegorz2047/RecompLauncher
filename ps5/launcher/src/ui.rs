@@ -137,7 +137,50 @@ mod win_ui {
         GameDetails,
         FileBrowser,
         ScanFolders,
+        LaunchResult,
         Launching,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CompatFilter {
+        NoPcCompilers,
+        VerifiedOnly,
+        All,
+    }
+
+    impl CompatFilter {
+        fn next(self) -> Self {
+            match self {
+                CompatFilter::NoPcCompilers => CompatFilter::VerifiedOnly,
+                CompatFilter::VerifiedOnly => CompatFilter::All,
+                CompatFilter::All => CompatFilter::NoPcCompilers,
+            }
+        }
+
+        fn matches(self, c: Ps5Compat) -> bool {
+            match self {
+                CompatFilter::NoPcCompilers => !c.is_known_pc_only(),
+                CompatFilter::VerifiedOnly => c.is_verified_ps5(),
+                CompatFilter::All => true,
+            }
+        }
+
+        fn label_key(self) -> &'static str {
+            match self {
+                CompatFilter::NoPcCompilers => "Filter: No PC Compilers",
+                CompatFilter::VerifiedOnly => "Filter: Verified PS5",
+                CompatFilter::All => "Filter: All Catalog",
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct DiagnosticModal {
+        title: String,
+        log_line: String,
+        advice: String,
+        game_idx: Option<usize>,
+        is_pc_only: bool,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -216,7 +259,7 @@ mod win_ui {
         catalog_items: Vec<CatalogApp>,
         filtered_indices: Vec<usize>,
         origin_idx: usize,
-        ps5_only_filter: bool,
+        compat_filter: CompatFilter,
         search_query: String,
         sort_alpha: bool,
         disc_idx: usize,
@@ -229,9 +272,12 @@ mod win_ui {
         local_index: LocalStorageIndex,
         detected_matches: Vec<DetectedCatalogMatch>,
         my_files_filtered: Vec<usize>,
-        my_files_ps5_only: bool,
+        my_files_filter: CompatFilter,
         my_files_idx: usize,
         pending_autolink: Option<(String, PathBuf, Option<PathBuf>)>,
+
+        // Full-screen diagnostic / PC-compiler explanation modal (never a silent return to menu!)
+        diag_modal: Option<DiagnosticModal>,
 
         // Guided 3-step Setup Wizard
         wizard_game_idx: usize,
@@ -323,11 +369,18 @@ mod win_ui {
                     .map(|addr| std::mem::transmute::<usize, ReadPad>(addr))
             };
 
-            let status_msg = config::take_last_exit_banner().unwrap_or_default();
+            let last_exit = config::take_last_exit_report();
+            let (initial_screen, initial_modal, status_msg) = if let Some(rep) = last_exit {
+                let gidx = games.iter().position(|g| g.name.eq_ignore_ascii_case(&rep.game));
+                let modal = build_exit_modal(ui.language, &rep.game, &rep.duration_s, &rep.log_error, gidx);
+                (Screen::LaunchResult, Some(modal), String::new())
+            } else {
+                (Screen::Main, None, String::new())
+            };
 
             let mut state = Self {
                 tab: if games.is_empty() { Tab::Discover } else { Tab::Library },
-                screen: Screen::Main,
+                screen: initial_screen,
                 ui,
                 paths,
                 games,
@@ -338,7 +391,7 @@ mod win_ui {
                 catalog_items: initial_apps,
                 filtered_indices: Vec::new(),
                 origin_idx: 0,
-                ps5_only_filter: true,
+                compat_filter: CompatFilter::NoPcCompilers,
                 search_query: String::new(),
                 sort_alpha: false,
                 disc_idx: 0,
@@ -349,9 +402,10 @@ mod win_ui {
                 local_index: LocalStorageIndex::default(),
                 detected_matches: Vec::new(),
                 my_files_filtered: Vec::new(),
-                my_files_ps5_only: true,
+                my_files_filter: CompatFilter::NoPcCompilers,
                 my_files_idx: 0,
                 pending_autolink: None,
+                diag_modal: initial_modal,
                 wizard_game_idx: 0,
                 wizard_row: 0,
                 wizard_candidates: Vec::new(),
@@ -418,16 +472,44 @@ mod win_ui {
 
         fn rebuild_my_files_matches(&mut self) {
             self.detected_matches = disc::match_catalog_to_local_copies(&self.catalog_items, &self.local_index);
+            let flt = self.my_files_filter;
             self.my_files_filtered = self
                 .detected_matches
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| !self.my_files_ps5_only || m.ps5_ready)
+                .filter(|(_, m)| flt.matches(m.compat))
                 .map(|(i, _)| i)
                 .collect();
             if self.my_files_idx >= self.my_files_filtered.len() {
                 self.my_files_idx = self.my_files_filtered.len().saturating_sub(1);
             }
+        }
+
+        fn open_pc_only_modal(&mut self, game_idx: usize) {
+            let Some(g) = self.games.get(game_idx) else { return };
+            let lang = self.lang();
+            let prep_reason = g
+                .prepare_step()
+                .map(|p| {
+                    if !p.label.is_empty() {
+                        format!("prepare: {}", p.label)
+                    } else {
+                        format!("prepare: {}", p.program.join(", "))
+                    }
+                })
+                .unwrap_or_else(|| format!("Executable: {}", g.executable_rel));
+            let advice = match lang {
+                Lang::Pl => "Ta rekompilacja zawiera kompilator kodu PC (np. zig / clang / cmake / ps2x_build), ktory wymaga uruchamiania podprocesow (zablokowane w Wine na PS5).\n\nCo mozesz zrobic:\n• Zbuduj pliki gry raz na PC (folder wynikowy np. extracted/ lub ps2EntryRunner.exe) i skopiuj do folderu gry na PS5.\n• Albo nacisnij Kwadrat, aby odinstalowac ten tytul i wrocic do gier oznaczonych jako PEWNE NA PS5.".into(),
+                _ => "This recompilation ships a PC code compiler (e.g. zig / clang / cmake / ps2x_build) which spawns child processes (unsupported in PS5 Wine).\n\nWhat you can do:\n• Run its one-time preparation once on a PC and copy the resulting folder back to PS5.\n• Or press Square to uninstall it cleanly and pick a PS5 VERIFIED title instead.".into(),
+            };
+            self.diag_modal = Some(DiagnosticModal {
+                title: format!("{} — {}", g.name, tr(lang, "PC COMPILER")),
+                log_line: prep_reason,
+                advice,
+                game_idx: Some(game_idx),
+                is_pc_only: true,
+            });
+            self.screen = Screen::LaunchResult;
         }
 
         fn lang(&self) -> Lang {
@@ -480,13 +562,13 @@ mod win_ui {
         fn rebuild_catalog_filter(&mut self) {
             let origin = ORIGIN_FILTERS[self.origin_idx];
             let q = self.search_query.trim().to_ascii_lowercase();
-            let ps5_only = self.ps5_only_filter;
+            let flt = self.compat_filter;
             let mut indices: Vec<usize> = self
                 .catalog_items
                 .iter()
                 .enumerate()
                 .filter(|(_, a)| {
-                    let compat_ok = !ps5_only || a.ps5_compat() == Ps5Compat::Ps5Ready;
+                    let compat_ok = flt.matches(a.ps5_compat());
                     let origin_ok = origin == "All" || a.origin_bucket() == origin;
                     let q_ok = q.is_empty()
                         || a.display_name().to_ascii_lowercase().contains(&q)
@@ -882,7 +964,46 @@ mod win_ui {
                 Screen::GameDetails => self.handle_detail_button(btn),
                 Screen::FileBrowser => self.handle_browser_button(btn),
                 Screen::ScanFolders => self.handle_folders_button(btn),
+                Screen::LaunchResult => self.handle_launch_result_button(btn),
                 Screen::Launching => {}
+            }
+        }
+
+        fn handle_launch_result_button(&mut self, btn: u16) {
+            if btn & CIRCLE != 0 {
+                self.diag_modal = None;
+                self.screen = Screen::Main;
+                self.tab = Tab::Library;
+                return;
+            }
+            let Some(modal) = self.diag_modal.clone() else {
+                self.screen = Screen::Main;
+                return;
+            };
+            if btn & CROSS != 0 && !modal.is_pc_only {
+                if let Some(gidx) = modal.game_idx {
+                    if gidx < self.games.len() {
+                        self.diag_modal = None;
+                        self.open_game_details(gidx);
+                        return;
+                    }
+                }
+            }
+            if btn & SQUARE != 0 {
+                if let Some(gidx) = modal.game_idx {
+                    if let Some(target) = self.games.get(gidx).cloned() {
+                        match library::uninstall_game(&target, self.ui.auto_backup_saves) {
+                            Ok(()) => {
+                                self.status_msg = format!("Uninstalled {}.", target.name);
+                                self.reload_library();
+                                self.diag_modal = None;
+                                self.screen = Screen::Main;
+                                self.tab = Tab::Library;
+                            }
+                            Err(e) => self.status_msg = e,
+                        }
+                    }
+                }
             }
         }
 
@@ -950,14 +1071,10 @@ mod win_ui {
                 return;
             }
             if btn & SQUARE != 0 {
-                self.my_files_ps5_only = !self.my_files_ps5_only;
+                self.my_files_filter = self.my_files_filter.next();
                 self.my_files_idx = 0;
                 self.rebuild_my_files_matches();
-                self.status_msg = tr(
-                    self.lang(),
-                    if self.my_files_ps5_only { "PS5 Ready Only" } else { "All Catalog" },
-                )
-                .to_owned();
+                self.status_msg = tr(self.lang(), self.my_files_filter.label_key()).to_owned();
                 return;
             }
             if self.my_files_filtered.is_empty() {
@@ -1107,10 +1224,7 @@ mod win_ui {
                 self.lib_idx = (self.lib_idx + 1) % self.games.len();
             } else if btn & CROSS != 0 {
                 if self.games[self.lib_idx].needs_pc_build() {
-                    self.status_msg = match self.lang() {
-                        Lang::Pl => "Ta gra wymaga kompilacji / skryptu na PC. Zbuduj ja raz na komputerze i skopiuj wynikowy folder do D:\\recomps.".into(),
-                        _ => "This title requires a PC compiler/script build. Build it once on PC and copy the resulting folder to D:\\recomps.".into(),
-                    };
+                    self.open_pc_only_modal(self.lib_idx);
                 } else if self.games[self.lib_idx].needs_setup() || self.games[self.lib_idx].needs_prepare() {
                     self.open_setup_wizard(self.lib_idx);
                 } else {
@@ -1153,14 +1267,10 @@ mod win_ui {
                 return;
             }
             if btn & SQUARE != 0 {
-                self.ps5_only_filter = !self.ps5_only_filter;
+                self.compat_filter = self.compat_filter.next();
                 self.disc_idx = 0;
                 self.rebuild_catalog_filter();
-                self.status_msg = if self.ps5_only_filter {
-                    tr(self.lang(), "PS5 Ready Only").to_owned()
-                } else {
-                    tr(self.lang(), "All Catalog").to_owned()
-                };
+                self.status_msg = tr(self.lang(), self.compat_filter.label_key()).to_owned();
                 return;
             }
             if btn & START != 0 {
@@ -1544,7 +1654,15 @@ mod win_ui {
 
             match self.detail_row {
                 0 if btn & CROSS != 0 => {
-                    self.begin_launch(PendingHandoff::Game(self.detail_game_idx));
+                    if self.games[self.detail_game_idx].needs_pc_build() {
+                        self.open_pc_only_modal(self.detail_game_idx);
+                    } else if self.games[self.detail_game_idx].needs_setup()
+                        || self.games[self.detail_game_idx].needs_prepare()
+                    {
+                        self.open_setup_wizard(self.detail_game_idx);
+                    } else {
+                        self.begin_launch(PendingHandoff::Game(self.detail_game_idx));
+                    }
                 }
                 1 if btn & CROSS != 0 => {
                     self.open_setup_wizard(self.detail_game_idx);
@@ -1796,9 +1914,9 @@ mod win_ui {
                         } else {
                             format!(" ({})", linked_notes.join(", "))
                         };
-                        let needs_wiz = !self.games[pos].needs_pc_build()
-                            && (self.games[pos].needs_setup() || self.games[pos].needs_prepare());
-                        if needs_wiz {
+                        if self.games[pos].needs_pc_build() {
+                            self.open_pc_only_modal(pos);
+                        } else if self.games[pos].needs_setup() || self.games[pos].needs_prepare() {
                             self.status_msg = match self.lang() {
                                 Lang::Pl => format!("Zainstalowano {}{note_suffix}! Kontynuuj w kreatorze.", snap.app_name),
                                 _ => format!("Installed {}{note_suffix}! Follow the Setup Wizard to finish.", snap.app_name),
@@ -2353,6 +2471,7 @@ mod win_ui {
             Screen::GameDetails => paint_game_details(dc, w, top_y, content_h, app, &fonts, &th),
             Screen::FileBrowser => paint_file_browser(dc, w, top_y, content_h, app, &fonts, &th),
             Screen::ScanFolders => paint_scan_folders(dc, w, top_y, content_h, app, &fonts, &th),
+            Screen::LaunchResult => paint_launch_result(dc, w, top_y, content_h, app, &fonts, &th),
             Screen::Launching => {}
         }
 
@@ -2394,7 +2513,7 @@ mod win_ui {
                     (LegendKey::Pill("L1/R1"), tr(lang, "Tabs")),
                     (LegendKey::Btn(PsBtn::Cross), tr(lang, "Install")),
                     (LegendKey::Btn(PsBtn::Triangle), tr(lang, "Rescan Drives")),
-                    (LegendKey::Btn(PsBtn::Square), tr(lang, if app.my_files_ps5_only { "PS5 Ready Only" } else { "All Catalog" })),
+                    (LegendKey::Btn(PsBtn::Square), tr(lang, app.my_files_filter.label_key())),
                     (LegendKey::Btn(PsBtn::Circle), tr(lang, "Exit")),
                 ],
                 Tab::Discover => vec![
@@ -2402,7 +2521,7 @@ mod win_ui {
                     (LegendKey::Pill("L2/R2"), tr(lang, "System")),
                     (LegendKey::Btn(PsBtn::Cross), tr(lang, "Install")),
                     (LegendKey::Btn(PsBtn::Triangle), tr(lang, "Search")),
-                    (LegendKey::Btn(PsBtn::Square), tr(lang, if app.ps5_only_filter { "PS5 Ready Only" } else { "All Catalog" })),
+                    (LegendKey::Btn(PsBtn::Square), tr(lang, app.compat_filter.label_key())),
                     (LegendKey::Pill("OPT"), tr(lang, if app.sort_alpha { "Sort: A-Z" } else { "Sort: Popular" })),
                 ],
                 Tab::WebQr => vec![
@@ -2435,6 +2554,11 @@ mod win_ui {
                 (LegendKey::Btn(PsBtn::Cross), tr(lang, "Add Folder")),
                 (LegendKey::Btn(PsBtn::Square), tr(lang, "Remove")),
                 (LegendKey::Btn(PsBtn::Circle), tr(lang, "Back")),
+            ],
+            Screen::LaunchResult => vec![
+                (LegendKey::Btn(PsBtn::Cross), tr(lang, "Open Game Options / Files")),
+                (LegendKey::Btn(PsBtn::Square), tr(lang, "Uninstall This Title")),
+                (LegendKey::Btn(PsBtn::Circle), tr(lang, "Return to Library")),
             ],
             Screen::Launching => vec![],
         };
@@ -2619,27 +2743,23 @@ mod win_ui {
         draw_text(dc, fonts.bold, tr(lang, "Rescan Drives"), 88, top_y, rw - 98, 42, th.cyan, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         let fx = 44 + rw + 14;
-        let fw = 270;
-        round_card(
-            dc,
-            fx,
-            top_y,
-            fw,
-            42,
-            10,
-            if app.my_files_ps5_only { rgb(20, 62, 48) } else { rgb(66, 48, 22) },
-            if app.my_files_ps5_only { th.mint } else { th.warn },
-        );
+        let fw = 320;
+        let (fbg, ffg) = match app.my_files_filter {
+            CompatFilter::VerifiedOnly => (rgb(20, 62, 48), th.mint),
+            CompatFilter::NoPcCompilers => (rgb(24, 52, 64), th.cyan),
+            CompatFilter::All => (rgb(66, 48, 22), th.warn),
+        };
+        round_card(dc, fx, top_y, fw, 42, 10, fbg, ffg);
         draw_ps_icon(dc, fx + 22, top_y + 21, 13, PsBtn::Square);
         draw_text(
             dc,
             fonts.bold,
-            tr(lang, if app.my_files_ps5_only { "PS5 Ready Only" } else { "All Catalog" }),
+            tr(lang, app.my_files_filter.label_key()),
             fx + 44,
             top_y,
             fw - 54,
             42,
-            if app.my_files_ps5_only { th.mint } else { th.warn },
+            ffg,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
@@ -2666,7 +2786,7 @@ mod win_ui {
             round_card(dc, 100, list_y + 60, w - 200, 230, 14, th.card, th.border);
             let (title, body) = if scanning {
                 (tr(lang, "Scanning USB & PS5 drives..."), "")
-            } else if !app.detected_matches.is_empty() && app.my_files_ps5_only {
+            } else if !app.detected_matches.is_empty() && app.my_files_filter != CompatFilter::All {
                 (
                     tr(lang, "Local files found, but matching titles require PC build (press Square to show all)."),
                     "",
@@ -2717,12 +2837,14 @@ mod win_ui {
             );
             let (blbl, bbg, bfg) = if app.is_installed_app(&item.id).is_some() {
                 (tr(lang, "Installed"), rgb(20, 68, 52), th.mint)
-            } else if m.ps5_ready {
-                (tr(lang, "PS5 READY"), rgb(24, 52, 64), th.cyan)
             } else {
-                (tr(lang, "PC SETUP"), rgb(86, 32, 42), th.danger)
+                match m.compat {
+                    Ps5Compat::VerifiedPs5 => (tr(lang, "PS5 VERIFIED"), rgb(20, 68, 52), th.mint),
+                    Ps5Compat::Unverified => (tr(lang, "UNVERIFIED"), rgb(66, 52, 24), th.warn),
+                    Ps5Compat::NeedsPcSetup => (tr(lang, "PC COMPILER"), rgb(86, 32, 42), th.danger),
+                }
             };
-            let _ = draw_badge(dc, fonts.small, blbl, 44 + left_w - 156, ry + (row_h - 28) / 2, bbg, bfg);
+            let _ = draw_badge(dc, fonts.small, blbl, 44 + left_w - 178, ry + (row_h - 28) / 2, bbg, bfg);
         }
 
         // Right preview card showing matched local file + keys + 1-click Install & Auto-Link CTA
@@ -2744,10 +2866,16 @@ mod win_ui {
         iy += 42;
 
         let mut bx = right_x + 24;
-        if m.ps5_ready {
-            bx += draw_badge(dc, fonts.small, tr(lang, "PS5 READY"), bx, iy, rgb(20, 68, 52), th.mint);
-        } else {
-            bx += draw_badge(dc, fonts.small, tr(lang, "PC SETUP"), bx, iy, rgb(86, 32, 42), th.danger);
+        match m.compat {
+            Ps5Compat::VerifiedPs5 => {
+                bx += draw_badge(dc, fonts.small, tr(lang, "PS5 VERIFIED"), bx, iy, rgb(20, 68, 52), th.mint);
+            }
+            Ps5Compat::Unverified => {
+                bx += draw_badge(dc, fonts.small, tr(lang, "UNVERIFIED"), bx, iy, rgb(66, 52, 24), th.warn);
+            }
+            Ps5Compat::NeedsPcSetup => {
+                bx += draw_badge(dc, fonts.small, tr(lang, "PC COMPILER"), bx, iy, rgb(86, 32, 42), th.danger);
+            }
         }
         bx += draw_badge(dc, fonts.small, &m.reason, bx, iy, rgb(24, 52, 64), th.cyan);
         let _ = bx;
@@ -2785,7 +2913,7 @@ mod win_ui {
         let cta_y = list_y + list_h - 68;
         if app.is_installed_app(&item.id).is_some() {
             draw_cta_button(dc, fonts, right_x + 24, cta_y, right_w - 48, 54, Some(PsBtn::Cross), tr(lang, "AUTO-LINK & OPEN"), rgb(24, 62, 74), th.cyan, th.snow);
-        } else if m.ps5_ready {
+        } else if !m.compat.is_known_pc_only() {
             draw_cta_button(dc, fonts, right_x + 24, cta_y, right_w - 48, 54, Some(PsBtn::Cross), tr(lang, "INSTALL & AUTO-LINK MY FILE"), th.mint, th.mint, th.bg);
         } else {
             draw_cta_button(dc, fonts, right_x + 24, cta_y, right_w - 48, 54, Some(PsBtn::Cross), tr(lang, "INSTALL (NEEDS PC BUILD)"), rgb(76, 50, 22), th.warn, th.snow);
@@ -2839,29 +2967,25 @@ mod win_ui {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        // PS5 Ready filter toggle pill (Square)
+        // 3-state compatibility filter toggle pill (Square)
         let fx = 44 + search_w + 14;
-        let fw = 270;
-        round_card(
-            dc,
-            fx,
-            bar2_y,
-            fw,
-            42,
-            10,
-            if app.ps5_only_filter { rgb(20, 62, 48) } else { rgb(66, 48, 22) },
-            if app.ps5_only_filter { th.mint } else { th.warn },
-        );
+        let fw = 310;
+        let (fbg, ffg) = match app.compat_filter {
+            CompatFilter::VerifiedOnly => (rgb(20, 62, 48), th.mint),
+            CompatFilter::NoPcCompilers => (rgb(24, 52, 64), th.cyan),
+            CompatFilter::All => (rgb(66, 48, 22), th.warn),
+        };
+        round_card(dc, fx, bar2_y, fw, 42, 10, fbg, ffg);
         draw_ps_icon(dc, fx + 22, bar2_y + 21, 13, PsBtn::Square);
         draw_text(
             dc,
             fonts.bold,
-            tr(lang, if app.ps5_only_filter { "PS5 Ready Only" } else { "All Catalog" }),
+            tr(lang, app.compat_filter.label_key()),
             fx + 44,
             bar2_y,
             fw - 54,
             42,
-            if app.ps5_only_filter { th.mint } else { th.warn },
+            ffg,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
@@ -2943,12 +3067,14 @@ mod win_ui {
             );
             let (blbl, bbg, bfg) = if app.is_installed_app(&item.id).is_some() {
                 (tr(lang, "Installed"), rgb(20, 68, 52), th.mint)
-            } else if item.ps5_compat() == Ps5Compat::NeedsPcSetup {
-                (tr(lang, "PC SETUP"), rgb(86, 32, 42), th.danger)
             } else {
-                (tr(lang, "PS5 READY"), rgb(24, 52, 64), th.cyan)
+                match item.ps5_compat() {
+                    Ps5Compat::VerifiedPs5 => (tr(lang, "PS5 VERIFIED"), rgb(20, 68, 52), th.mint),
+                    Ps5Compat::Unverified => (tr(lang, "UNVERIFIED"), rgb(66, 52, 24), th.warn),
+                    Ps5Compat::NeedsPcSetup => (tr(lang, "PC COMPILER"), rgb(86, 32, 42), th.danger),
+                }
             };
-            let _ = draw_badge(dc, fonts.small, blbl, 44 + left_w - 156, ry + (row_h - 28) / 2, bbg, bfg);
+            let _ = draw_badge(dc, fonts.small, blbl, 44 + left_w - 178, ry + (row_h - 28) / 2, bbg, bfg);
         }
 
         // Right-hand preview card
@@ -2967,14 +3093,20 @@ mod win_ui {
         draw_text(dc, fonts.heading, item.display_name(), right_x + 24, iy, right_w - 48, 36, th.snow, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         iy += 42;
         let mut bx = right_x + 24;
-        if item.ps5_compat() == Ps5Compat::Ps5Ready {
-            bx += draw_badge(dc, fonts.small, tr(lang, "PS5 READY"), bx, iy, rgb(20, 68, 52), th.mint);
-        } else {
-            bx += draw_badge(dc, fonts.small, tr(lang, "PC SETUP"), bx, iy, rgb(86, 32, 42), th.danger);
+        match item.ps5_compat() {
+            Ps5Compat::VerifiedPs5 => {
+                bx += draw_badge(dc, fonts.small, tr(lang, "PS5 VERIFIED"), bx, iy, rgb(20, 68, 52), th.mint);
+            }
+            Ps5Compat::Unverified => {
+                bx += draw_badge(dc, fonts.small, tr(lang, "UNVERIFIED"), bx, iy, rgb(66, 52, 24), th.warn);
+            }
+            Ps5Compat::NeedsPcSetup => {
+                bx += draw_badge(dc, fonts.small, tr(lang, "PC COMPILER"), bx, iy, rgb(86, 32, 42), th.danger);
+            }
         }
         if item.requires_original_copy() {
             bx += draw_badge(dc, fonts.small, tr(lang, "NEEDS COPY"), bx, iy, rgb(76, 52, 20), th.warn);
-        } else {
+        } else if item.ps5_compat().is_verified_ps5() {
             bx += draw_badge(dc, fonts.small, tr(lang, "STANDALONE"), bx, iy, rgb(24, 52, 64), th.cyan);
         }
         if !item.origin.is_empty() && bx + 110 < right_x + right_w - 24 {
@@ -2994,6 +3126,91 @@ mod win_ui {
         } else {
             draw_cta_button(dc, fonts, right_x + 24, cta_y, right_w - 48, 54, Some(PsBtn::Cross), tr(lang, "DOWNLOAD & INSTALL"), th.mint, th.mint, th.bg);
         }
+    }
+
+    fn build_exit_modal(
+        lang: Lang,
+        game: &str,
+        duration_s: &str,
+        log_error: &str,
+        game_idx: Option<usize>,
+    ) -> DiagnosticModal {
+        let low = log_error.to_ascii_lowercase();
+        let is_pc_only = low.contains("needs building")
+            || low.contains("tar.exe is required")
+            || low.contains("exefs/main is missing");
+        let advice = if is_pc_only {
+            match lang {
+                Lang::Pl => "Gra nie mogla znalezc gotowych plikow skompilowanych / wypakowanych przez narzedzie PC.\n\nCo mozesz zrobic:\n• Jesli ta gra wymaga kompilacji (zig / clang / ps2x_build), przygotuj jej folder raz na PC i skopiuj wynik na PS5.\n• Mozesz tez usunac te gre (Kwadrat) i wybrac gre z zielona etykieta PEWNE NA PS5.".into(),
+                _ => "The game could not find prepared/compiled game files required before launching.\n\nWhat you can do:\n• If this title compiles code on PC (zig / clang / ps2x_build), run its setup once on PC and copy the folder to PS5.\n• Or press Square to uninstall it and pick a PS5 VERIFIED title instead.".into(),
+            }
+        } else if low.contains("missing dll") || low.contains("module not found") {
+            match lang {
+                Lang::Pl => "Grze brakuje biblioteki Windows DLL w srodowisku PS5 Wine.\nSprobuj zmienic Silnik graficzny w Opcjach gry (X) albo wyslij log z Panelu WWW.".into(),
+                _ => "A required Windows DLL was not found in the PS5 Wine runtime.\nTry switching Graphics API in Game Options (X) or download logs via Web Companion.".into(),
+            }
+        } else {
+            match lang {
+                Lang::Pl => "Gra zamknela sie zbyt szybko po uruchomieniu.\n\nCo warto sprawdzic:\n• Otworz Opcje gry (X) i zmien Silnik graficzny (DXVK / Zink OpenGL / GDI).\n• Sprawdz w Kreatorze plikow czy wybrany ROM / ISO ma wlasciwy region i format.\n• W Ustawieniach mozesz wlaczyc Log diagnostyczny (nastepna gra), zeby zobaczyc szczegoly.".into(),
+                _ => "The game exited right after launching.\n\nWhat to try:\n• Open Game Options (X) and switch Graphics API (DXVK / OpenGL Zink / GDI).\n• Check Setup Wizard to confirm your ROM/ISO format and region.\n• Enable Diagnostic Trace in Settings for detailed logs.".into(),
+            }
+        };
+        DiagnosticModal {
+            title: match lang {
+                Lang::Pl => format!("{game} — Zamknieto po {duration_s}s"),
+                _ => format!("{game} — Exited after {duration_s}s"),
+            },
+            log_line: if log_error.is_empty() {
+                match lang {
+                    Lang::Pl => "Brak komunikatu bledu w logu sesji (ciche wyjscie programu).".into(),
+                    _ => "No explicit error line printed in session log (silent process exit).".into(),
+                }
+            } else {
+                log_error.to_owned()
+            },
+            advice,
+            game_idx,
+            is_pc_only,
+        }
+    }
+
+    unsafe fn paint_launch_result(dc: HDC, w: i32, top_y: i32, content_h: i32, app: &AppState, fonts: &Fonts, th: &Theme) {
+        let Some(modal) = &app.diag_modal else {
+            return;
+        };
+        let lang = app.lang();
+        let cw = (w - 220).min(1260);
+        let ch = (content_h - 40).min(660);
+        let cx = (w - cw) / 2;
+        let cy = top_y + (content_h - ch) / 2;
+        let accent = if modal.is_pc_only { th.danger } else { th.warn };
+
+        round_card(dc, cx, cy, cw, ch, 18, th.card, accent);
+        fill_rect_rgb(dc, cx, cy, cw, 6, accent);
+
+        draw_text(dc, fonts.small, tr(lang, "Why did this game close?"), cx + 36, cy + 24, cw - 72, 26, accent, DT_LEFT | DT_SINGLELINE);
+        draw_text(dc, fonts.title, &modal.title, cx + 36, cy + 54, cw - 72, 48, th.snow, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        draw_text(dc, fonts.small, tr(lang, "Detected reason from log:"), cx + 36, cy + 120, cw - 72, 26, th.muted, DT_LEFT | DT_SINGLELINE);
+        round_card(dc, cx + 36, cy + 152, cw - 72, 86, 12, th.bg, accent);
+        draw_text(dc, fonts.mono, &modal.log_line, cx + 54, cy + 164, cw - 108, 64, th.warn, DT_LEFT | DT_WORDBREAK);
+
+        draw_text(dc, fonts.small, tr(lang, "What this means & next steps:"), cx + 36, cy + 256, cw - 72, 26, th.mint, DT_LEFT | DT_SINGLELINE);
+        draw_text(dc, fonts.body, &modal.advice, cx + 36, cy + 290, cw - 72, ch - 390, th.snow, DT_LEFT | DT_WORDBREAK);
+
+        // Big unmistakable action buttons along the bottom of the diagnostic modal
+        let by = cy + ch - 82;
+        let mut bx = cx + 36;
+        if !modal.is_pc_only && modal.game_idx.is_some() {
+            draw_cta_button(dc, fonts, bx, by, 370, 56, Some(PsBtn::Cross), tr(lang, "Open Game Options / Files"), th.mint, th.mint, th.bg);
+            bx += 390;
+        }
+        if modal.game_idx.is_some() {
+            draw_cta_button(dc, fonts, bx, by, 320, 56, Some(PsBtn::Square), tr(lang, "Uninstall This Title"), rgb(86, 32, 42), th.danger, th.snow);
+            bx += 340;
+        }
+        let rem_w = (cx + cw - 36 - bx).max(260).min(360);
+        draw_cta_button(dc, fonts, bx, by, rem_w, 56, Some(PsBtn::Circle), tr(lang, "Return to Library"), rgb(28, 46, 58), th.border, th.snow);
     }
 
     unsafe fn paint_osk_overlay(dc: HDC, w: i32, h: i32, app: &AppState, fonts: &Fonts, th: &Theme) {

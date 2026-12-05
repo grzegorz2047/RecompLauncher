@@ -409,7 +409,12 @@ fn handle_connection(
                         "blurb": a.blurb,
                         "needs": a.needs,
                         "downloads": a.downloads,
-                        "ps5_ready": a.ps5_compat() == crate::catalog::Ps5Compat::Ps5Ready,
+                        "ps5_ready": a.ps5_compat().is_verified_ps5(),
+                        "ps5_compat": match a.ps5_compat() {
+                            crate::catalog::Ps5Compat::VerifiedPs5 => "verified",
+                            crate::catalog::Ps5Compat::Unverified => "unverified",
+                            crate::catalog::Ps5Compat::NeedsPcSetup => "pc_only",
+                        },
                         "requires_copy": a.requires_original_copy(),
                     })
                 })

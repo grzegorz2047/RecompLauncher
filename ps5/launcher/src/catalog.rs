@@ -19,10 +19,22 @@ pub const PC_CATALOG_URL: &str = "https://recomplauncher.com/pc-catalog.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ps5Compat {
-    /// Runs 100% on PS5 (prebuilt .exe, optional pure-Rust disc unpack, or single-exe prepare tool).
-    Ps5Ready,
-    /// Requires external multi-process PC build/script (e.g. `ps2x_build.exe` C++ compiler, `.bat`/`.cmd`, `python.exe`).
+    /// Confirmed by an embedded catalog manifest to have NO PC compiler step (prebuilt .exe or single-exe asset prep).
+    VerifiedPs5,
+    /// Catalog entry has no embedded manifest yet (`launcher: null`) — may work on PS5 or may ship a PC compiler inside the archive.
+    Unverified,
+    /// Confirmed to require external multi-process PC build/script (`ps2x_build`, `zig`, `clang`, `builder`, `python`, `.bat`).
     NeedsPcSetup,
+}
+
+impl Ps5Compat {
+    pub fn is_known_pc_only(self) -> bool {
+        self == Ps5Compat::NeedsPcSetup
+    }
+
+    pub fn is_verified_ps5(self) -> bool {
+        self == Ps5Compat::VerifiedPs5
+    }
 }
 
 /// Returns true if a manifest `program` candidate list contains at least one native Windows `.exe`
@@ -247,10 +259,11 @@ impl CatalogApp {
         }
     }
 
-    /// Classify whether this catalog title can be installed & set up 100% on PS5 without a PC.
+    /// Classify whether this catalog title is manifest-verified for PS5, unverified (no manifest in catalog),
+    /// or known to require a PC C++/Zig/Python/Batch compiler step.
     pub fn ps5_compat(&self) -> Ps5Compat {
         let Some(launcher) = &self.launcher else {
-            return Ps5Compat::Ps5Ready;
+            return Ps5Compat::Unverified;
         };
         if let Some(prep) = launcher.get("prepare") {
             let prep_progs = extract_program_list(Some(prep)).unwrap_or_default();
@@ -264,7 +277,7 @@ impl CatalogApp {
                 return Ps5Compat::NeedsPcSetup;
             }
         }
-        Ps5Compat::Ps5Ready
+        Ps5Compat::VerifiedPs5
     }
 
     /// True if the embedded manifest declares required user game files (ROM/ISO/folder).
@@ -839,14 +852,14 @@ mod tests {
     #[test]
     fn ps5_compat_distinguishes_standalone_single_exe_prepare_and_pc_builders() {
         let mut standalone = CatalogApp::default();
-        assert_eq!(standalone.ps5_compat(), Ps5Compat::Ps5Ready);
+        assert_eq!(standalone.ps5_compat(), Ps5Compat::Unverified);
 
         let mut single_exe_prep = CatalogApp::default();
         single_exe_prep.launcher = Some(serde_json::json!({
             "prepare": { "program": ["reblue.AppImage", "reblue.exe"], "args": ["--prepare-content"] },
             "start": { "program": ["reblue.exe"] }
         }));
-        assert_eq!(single_exe_prep.ps5_compat(), Ps5Compat::Ps5Ready);
+        assert_eq!(single_exe_prep.ps5_compat(), Ps5Compat::VerifiedPs5);
 
         let mut ps2x = CatalogApp::default();
         ps2x.launcher = Some(serde_json::json!({
@@ -881,7 +894,7 @@ mod tests {
             "prepare": { "program": ["skate3.exe"], "label": "Game files from your disc" },
             "start": { "program": ["skate3.exe"] }
         }));
-        assert_eq!(asset_prep.ps5_compat(), Ps5Compat::Ps5Ready);
+        assert_eq!(asset_prep.ps5_compat(), Ps5Compat::VerifiedPs5);
 
         standalone.launcher = Some(serde_json::json!({
             "game": { "kind": "iso" },
