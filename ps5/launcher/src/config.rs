@@ -489,11 +489,56 @@ pub fn take_last_exit_report() -> Option<LastExitReport> {
     })
 }
 
-/// Inspect the newest `logs/session-*.log` for a concise, human-readable root-cause hint.
+#[derive(Debug, Clone)]
+pub struct LastLaunchMeta {
+    pub game_id: String,
+    pub game_name: String,
+    pub is_setup_tool: bool,
+}
+
+pub fn save_last_launch_meta(game_id: &str, game_name: &str, is_setup_tool: bool) {
+    let root = storage_root_dir();
+    let _ = fs::create_dir_all(&root);
+    let body = format!(
+        "game_id={game_id}\ngame_name={game_name}\nis_setup={}\n",
+        if is_setup_tool { 1 } else { 0 }
+    );
+    let _ = fs::write(root.join("last_launch_meta.txt"), body);
+}
+
+pub fn take_last_launch_meta() -> Option<LastLaunchMeta> {
+    let path = storage_root_dir().join("last_launch_meta.txt");
+    let raw = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let mut game_id = String::new();
+    let mut game_name = String::new();
+    let mut is_setup_tool = false;
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "game_id" => game_id = v.trim().to_owned(),
+                "game_name" => game_name = v.trim().to_owned(),
+                "is_setup" => is_setup_tool = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"),
+                _ => {}
+            }
+        }
+    }
+    if game_id.is_empty() && game_name.is_empty() {
+        return None;
+    }
+    Some(LastLaunchMeta {
+        game_id,
+        game_name,
+        is_setup_tool,
+    })
+}
+
+/// Inspect the newest GAME `logs/session-*.log` (`profile=recomplauncher-game`) for a concise root-cause hint.
+/// Crucially skips `profile=recomplauncher-library` logs (the launcher's own current session is always newest!).
 pub fn read_latest_session_error_hint() -> Option<String> {
     let logs_dir = storage_root_dir().join("logs");
     let rd = fs::read_dir(&logs_dir).ok()?;
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut game_logs: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
@@ -502,19 +547,39 @@ pub fn read_latest_session_error_hint() -> Option<String> {
         }
         if let Ok(meta) = entry.metadata() {
             if let Ok(mtime) = meta.modified() {
-                if newest.as_ref().is_none_or(|(best, _)| mtime > *best) {
-                    newest = Some((mtime, p));
-                }
+                game_logs.push((mtime, p));
             }
         }
     }
-    let (_, log_path) = newest?;
-    let text = fs::read_to_string(&log_path).ok()?;
+    game_logs.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut target_text = None;
+    for (_, p) in game_logs {
+        if let Ok(text) = fs::read_to_string(&p) {
+            let first = text.lines().next().unwrap_or("");
+            if first.contains("profile=recomplauncher-game") {
+                target_text = Some(text);
+                break;
+            }
+        }
+    }
+    let text = target_text?;
     for line in text.lines().rev() {
         let t = line.trim();
         let low = t.to_ascii_lowercase();
         if low.contains("needs building") {
             return Some("This title needs to be compiled on PC first (ps2x_build).".into());
+        }
+        if low.contains("err:commdlg:create_dialog")
+            || low.contains("system.windows.application")
+            || low.contains("fatal error in the mono runtime")
+        {
+            return Some("Windows .NET / WPF GUI setup wizard cannot run on PS5 Wine.".into());
+        }
+        if low.contains("could not be started (error 50)")
+            || (low.contains("c00000bb") && !low.contains("wineboot"))
+        {
+            return Some("Child process spawn blocked by PS5 single-process Wine (error 50).".into());
         }
         if let Some((_, msg)) = t.split_once("WINESERVER ") {
             let m = msg.trim();
@@ -548,6 +613,9 @@ pub fn read_latest_session_error_hint() -> Option<String> {
                 let short: String = m.chars().take(160).collect();
                 return Some(short);
             }
+        }
+        if low.contains("wined3d_adapter_gl_init") || low.contains("wined3d_caps_gl_ctx_create") {
+            return Some("Graphics init failed (Direct3D/OpenGL context unavailable — try DXVK/OpenGL/GDI in Game Options).".into());
         }
         if low.contains("cannot find") || low.contains("failed to open") || low.contains("rom not found") {
             let short: String = t.chars().take(160).collect();

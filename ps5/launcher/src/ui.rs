@@ -368,9 +368,58 @@ mod win_ui {
                     .map(|addr| std::mem::transmute::<usize, ReadPad>(addr))
             };
 
+            let last_meta = config::take_last_launch_meta();
             let last_exit = config::take_last_exit_report();
-            let (initial_screen, initial_modal, status_msg) = if let Some(rep) = last_exit {
-                let gidx = games.iter().position(|g| g.name.eq_ignore_ascii_case(&rep.game));
+            let mut initial_lib_idx = 0usize;
+            let (initial_screen, initial_modal, status_msg) = if let Some(meta) = last_meta {
+                let gidx = games
+                    .iter()
+                    .position(|g| g.id.eq_ignore_ascii_case(&meta.game_id))
+                    .or_else(|| games.iter().position(|g| g.name.eq_ignore_ascii_case(&meta.game_name)));
+                if let Some(pos) = gidx {
+                    initial_lib_idx = pos;
+                }
+                if meta.is_setup_tool {
+                    let prep_ok = gidx.is_some_and(|pos| games[pos].is_prepare_done());
+                    if prep_ok {
+                        let msg = match ui.language {
+                            Lang::Pl => format!(
+                                "Przygotowanie {} zakonczone! Pliki gotowe — nacisnij X aby uruchomic gre.",
+                                meta.game_name
+                            ),
+                            _ => format!(
+                                "{} files prepared! Press X to launch the game now.",
+                                meta.game_name
+                            ),
+                        };
+                        (Screen::Main, None, msg)
+                    } else {
+                        let log_err = last_exit
+                            .as_ref()
+                            .map(|r| r.log_error.clone())
+                            .filter(|s| !s.is_empty())
+                            .or_else(config::read_latest_session_error_hint)
+                            .unwrap_or_default();
+                        let dur = last_exit
+                            .as_ref()
+                            .map(|r| r.duration_s.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("?");
+                        let modal = build_exit_modal(ui.language, &format!("{} Setup", meta.game_name), dur, &log_err, gidx);
+                        (Screen::LaunchResult, Some(modal), String::new())
+                    }
+                } else if let Some(rep) = last_exit {
+                    let modal = build_exit_modal(ui.language, &rep.game, &rep.duration_s, &rep.log_error, gidx);
+                    (Screen::LaunchResult, Some(modal), String::new())
+                } else {
+                    (Screen::Main, None, String::new())
+                }
+            } else if let Some(rep) = last_exit {
+                let clean_name = rep.game.strip_suffix(" Setup").unwrap_or(&rep.game);
+                let gidx = games.iter().position(|g| g.name.eq_ignore_ascii_case(clean_name));
+                if let Some(pos) = gidx {
+                    initial_lib_idx = pos;
+                }
                 let modal = build_exit_modal(ui.language, &rep.game, &rep.duration_s, &rep.log_error, gidx);
                 (Screen::LaunchResult, Some(modal), String::new())
             } else {
@@ -383,7 +432,7 @@ mod win_ui {
                 ui,
                 paths,
                 games,
-                lib_idx: 0,
+                lib_idx: initial_lib_idx,
                 catalog_shared,
                 catalog_status,
                 catalog_dirty,
@@ -883,6 +932,7 @@ mod win_ui {
                                 graphics_override: g.graphics_override,
                                 is_setup_tool: false,
                             };
+                            config::save_last_launch_meta(&g.id, &g.name, false);
                             handoff::write_game_handoff(&req).map(|_| ())
                         }
                     } else {
@@ -891,7 +941,12 @@ mod win_ui {
                 }
                 PendingHandoff::PrepareTool(idx) => {
                     if let Some(g) = self.games.get_mut(idx) {
-                        g.prepare_completed = true;
+                        let has_done_marker = g
+                            .prepare_step()
+                            .is_some_and(|p| !p.done.is_empty());
+                        if !has_done_marker {
+                            g.prepare_completed = true;
+                        }
                         g.discovered_local = false;
                         let _ = library::upsert_installed_game(g.clone());
                         g.resolve_prepare_plan().and_then(|(exe, work_dir, args, env_pairs)| {
@@ -906,6 +961,7 @@ mod win_ui {
                                 graphics_override: handoff::GraphicsOverride::Auto,
                                 is_setup_tool: true,
                             };
+                            config::save_last_launch_meta(&g.id, &g.name, true);
                             handoff::write_game_handoff(&req).map(|_| ())
                         })
                     } else {
@@ -3159,11 +3215,14 @@ mod win_ui {
         let low = log_error.to_ascii_lowercase();
         let is_pc_only = low.contains("needs building")
             || low.contains("tar.exe is required")
-            || low.contains("exefs/main is missing");
+            || low.contains("exefs/main is missing")
+            || low.contains(".net / wpf")
+            || low.contains("child process spawn blocked")
+            || low.contains("error 50");
         let advice = if is_pc_only {
             match lang {
-                Lang::Pl => "Gra nie mogla znalezc gotowych plikow skompilowanych / wypakowanych przez narzedzie PC.\n\nCo mozesz zrobic:\n• Jesli ta gra wymaga kompilacji (zig / clang / ps2x_build), przygotuj jej folder raz na PC i skopiuj wynik na PS5.\n• Mozesz tez usunac te gre (Kwadrat) i wybrac gre z zielona etykieta PEWNE NA PS5.".into(),
-                _ => "The game could not find prepared/compiled game files required before launching.\n\nWhat you can do:\n• If this title compiles code on PC (zig / clang / ps2x_build), run its setup once on PC and copy the folder to PS5.\n• Or press Square to uninstall it and pick a PS5 VERIFIED title instead.".into(),
+                Lang::Pl => "Ten program wymaga instalatora Windows (.NET/WPF) albo uruchamiania procesow potomnych / kompilacji, czego jednowatkowy PS5 Wine nie obsluguje.\n\nCo mozesz zrobic:\n• Jesli chcesz zagrac w ten tytul, zainstaluj/skompiluj go raz na PC i skopiuj gotowy folder gry na PS5.\n• Mozesz tez usunac ten wpis (Kwadrat) i wybrac tytul z zielona etykieta PEWNE NA PS5.".into(),
+                _ => "This title relies on a Windows GUI installer (.NET/WPF) or multi-process PC compiler that single-process PS5 Wine cannot run.\n\nWhat you can do:\n• Run its setup/compiler once on PC and copy the built game folder to PS5.\n• Or press Square to uninstall it and pick a PS5 VERIFIED title instead.".into(),
             }
         } else if low.contains("missing dll") || low.contains("module not found") {
             match lang {

@@ -37,6 +37,33 @@ impl Ps5Compat {
     }
 }
 
+/// True if a catalog Windows download asset is a Windows Setup/MSI installer or PC source-builder archive
+/// that cannot install or compile inside PS5's single-process Wine runtime.
+pub fn is_installer_or_builder_asset(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    if low.ends_with(".msi") {
+        return true;
+    }
+    if low.ends_with(".exe")
+        && (low.contains("setup")
+            || low.contains("installer")
+            || low.contains("builder")
+            || low.contains("install"))
+    {
+        return true;
+    }
+    low.contains("-builder")
+        || low.contains("builder-")
+        || low.contains("builder.")
+        || low.contains("recompbuilder")
+        || low.contains("-setup-")
+        || low.contains("-setup.")
+        || low.contains("_setup")
+}
+
 /// Returns true if a manifest `program` candidate list contains at least one native Windows `.exe`
 /// that can execute inside PS5's single-process Wine runtime (no C++ source compiler, batch script, or Python wrapper).
 pub fn is_ps5_runnable_programs(candidates: &[String]) -> bool {
@@ -44,6 +71,23 @@ pub fn is_ps5_runnable_programs(candidates: &[String]) -> bool {
         return true;
     }
     candidates.iter().any(|raw| is_single_process_win_exe(raw))
+}
+
+/// Returns true if a `start.program` list contains a real playable Windows `.exe` (not a `*Setup.exe` / installer).
+pub fn is_ps5_runnable_start_programs(candidates: &[String]) -> bool {
+    if candidates.is_empty() {
+        return true;
+    }
+    candidates.iter().any(|raw| {
+        if !is_single_process_win_exe(raw) {
+            return false;
+        }
+        let base = raw.trim().rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+        !base.ends_with("setup.exe")
+            && !base.ends_with("installer.exe")
+            && !base.contains("-setup")
+            && !base.contains("setup-")
+    })
 }
 
 /// Returns true if a manifest `prepare` step can run inside PS5's single-process Wine runtime
@@ -260,8 +304,20 @@ impl CatalogApp {
     }
 
     /// Classify whether this catalog title is manifest-verified for PS5, unverified (no manifest in catalog),
-    /// or known to require a PC C++/Zig/Python/Batch compiler step.
+    /// or known to require a PC C++/Zig/Python/Batch compiler or Windows Setup/MSI installer step.
     pub fn ps5_compat(&self) -> Ps5Compat {
+        if let Some(pat) = self.windows_asset_pattern() {
+            if is_installer_or_builder_asset(&pat) {
+                return Ps5Compat::NeedsPcSetup;
+            }
+        }
+        if let Some((url, _, name)) = self.direct_windows_file() {
+            if name.as_deref().is_some_and(is_installer_or_builder_asset)
+                || is_installer_or_builder_asset(&url)
+            {
+                return Ps5Compat::NeedsPcSetup;
+            }
+        }
         let Some(launcher) = &self.launcher else {
             return Ps5Compat::Unverified;
         };
@@ -273,7 +329,7 @@ impl CatalogApp {
             }
         }
         if let Some(start_progs) = extract_program_list(launcher.get("start")) {
-            if !start_progs.is_empty() && !is_ps5_runnable_programs(&start_progs) {
+            if !start_progs.is_empty() && !is_ps5_runnable_start_programs(&start_progs) {
                 return Ps5Compat::NeedsPcSetup;
             }
         }
@@ -895,6 +951,17 @@ mod tests {
             "start": { "program": ["skate3.exe"] }
         }));
         assert_eq!(asset_prep.ps5_compat(), Ps5Compat::VerifiedPs5);
+
+        let mut pla_setup = CatalogApp::default();
+        pla_setup.assets.insert("windows".into(), serde_json::json!("PLARecompSetup.exe"));
+        pla_setup.launcher = Some(serde_json::json!({
+            "start": { "program": ["PLA.exe"] }
+        }));
+        assert_eq!(pla_setup.ps5_compat(), Ps5Compat::NeedsPcSetup);
+
+        let mut nx2_setup = CatalogApp::default();
+        nx2_setup.assets.insert("windows".into(), serde_json::json!("NX2navi-Setup-*.exe"));
+        assert_eq!(nx2_setup.ps5_compat(), Ps5Compat::NeedsPcSetup);
 
         standalone.launcher = Some(serde_json::json!({
             "game": { "kind": "iso" },

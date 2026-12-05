@@ -104,11 +104,13 @@ impl InstalledGame {
         Vec::new()
     }
 
-    /// True when this recompilation requires an external multi-process PC build/script
-    /// (e.g. `ps2x_build.exe`, `.bat`/`.cmd`, `python.exe`) that cannot run in single-process PS5 Wine,
-    /// and no prebuilt runner executable is ready yet.
+    /// True when this recompilation requires an external multi-process PC build/script or Windows installer
+    /// (e.g. `ps2x_build.exe`, `.bat`/`.cmd`, `python.exe`, `*Setup.exe`, bundled `zig/`) that cannot run
+    /// in single-process PS5 Wine, and no prebuilt runner executable is ready yet.
     pub fn needs_pc_build(&self) -> bool {
+        let dir = Path::new(&self.install_dir);
         let exe_low = self.executable_rel.to_ascii_lowercase();
+        let exe_base = exe_low.rsplit(['/', '\\']).next().unwrap_or("");
         let is_ps2x_builder = exe_low.ends_with("ps2x_build.exe")
             || self
                 .manifest
@@ -117,6 +119,19 @@ impl InstalledGame {
                 .is_some_and(|p| p.program.iter().any(|n| n.to_ascii_lowercase().contains("ps2x_build")));
         if is_ps2x_builder {
             return self.find_built_ps2_runner().is_none();
+        }
+        // Windows Setup/MSI/Builder GUI installers (e.g. PLARecompSetup.exe, TriforceSetup.exe, HeyListenBuilder-Setup.exe)
+        if exe_base.ends_with("setup.exe")
+            || exe_base.ends_with("installer.exe")
+            || exe_base.contains("-setup")
+            || exe_base.contains("setup-")
+            || exe_base.contains("builder")
+        {
+            return true;
+        }
+        // Bundled Zig/C++ compiler toolchain inside an unverified archive (e.g. Arceuszada, SavageWindRecomp)
+        if dir.join("zig").is_dir() && !self.is_prepare_done() {
+            return true;
         }
         if let Some(prep) = self.prepare_step() {
             if !prep.program.is_empty()
@@ -127,11 +142,24 @@ impl InstalledGame {
             }
         }
         if let Some(start) = self.manifest.as_ref().and_then(|m| m.start.as_ref()) {
-            if !start.program.is_empty()
-                && !crate::catalog::is_ps5_runnable_programs(&start.program)
-                && self.find_built_ps2_runner().is_none()
-            {
-                return true;
+            if !start.program.is_empty() {
+                if !crate::catalog::is_ps5_runnable_start_programs(&start.program)
+                    && self.find_built_ps2_runner().is_none()
+                {
+                    return true;
+                }
+                // If manifest names a Windows start binary (e.g. PLA.exe) but only a Setup.exe was downloaded,
+                // mark it as requiring PC installation instead of launching the wrong installer binary!
+                let expects_win_exe = start
+                    .program
+                    .iter()
+                    .any(|p| p.to_ascii_lowercase().ends_with(".exe"));
+                if expects_win_exe
+                    && find_program_in(dir, &start.program).is_none()
+                    && self.find_built_ps2_runner().is_none()
+                {
+                    return true;
+                }
             }
         }
         false
@@ -1039,6 +1067,7 @@ where
     let mut notes = Vec::new();
     let inputs = game.setup_inputs();
     let has_manifest = game.manifest.is_some();
+    let mut used_copy = false;
 
     for inp in inputs {
         if matches!(game.input_status(&inp), InputState::Ready(_)) {
@@ -1060,7 +1089,14 @@ where
             continue;
         }
 
+        // NEVER stuff the base game disc/ROM into optional DLC/mappack/update slots (e.g. Halo 2's optional `dlc1`)
+        // and never duplicate the same single copy across multiple input slots!
+        if inp.optional || used_copy {
+            continue;
+        }
+
         if let Some(cp) = preferred_copy.filter(|p| p.exists()) {
+            used_copy = true;
             let huge_no_manifest = !has_manifest
                 && cp.is_file()
                 && fs::metadata(cp).map(|m| m.len() > 512 * 1024 * 1024).unwrap_or(false);
@@ -1487,6 +1523,69 @@ mod tests {
 
         let (_, _, args, _) = game.resolve_launch_plan();
         assert!(args.unwrap().contains("baserom.z64"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autolink_fills_required_game_only_and_skips_optional_dlc() {
+        let dir = std::env::temp_dir().join(format!("rl_autolink_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("halo2_recomp.exe"), b"MZ").unwrap();
+        fs::write(dir.join("halo2_import.exe"), b"MZ").unwrap();
+        let iso = dir.join("Halo 2.iso");
+        fs::write(&iso, b"XDVDFS").unwrap();
+
+        let manifest: RecompManifest = serde_json::from_str(
+            r#"{
+                "start": { "program": ["halo2_recomp.exe"] },
+                "prepare": {
+                    "program": ["halo2_import.exe"],
+                    "args": ["--prepare", "--game={input:game}", "--mappack={input:dlc1}"],
+                    "done": ["{install}/game_files/.halo2-prepared"]
+                },
+                "inputs": [
+                    { "id": "game", "role": "game", "label": "Halo 2 disc" },
+                    { "id": "dlc1", "role": "dlc", "optional": true, "label": "Map Pack disc" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let mut game = InstalledGame {
+            id: "halo2-recomp".into(),
+            name: "Halo 2 Recomp".into(),
+            origin: "xbox".into(),
+            repo: "dalves408/halo2-recomp".into(),
+            version: "1.1.9".into(),
+            install_dir: dir.to_string_lossy().into_owned(),
+            executable_rel: "halo2_recomp.exe".into(),
+            custom_args: String::new(),
+            input_mode: PcInputMode::Auto,
+            graphics_override: GraphicsOverride::Auto,
+            favorite: false,
+            cover_url: String::new(),
+            cover_file: String::new(),
+            needs: String::new(),
+            input_paths: BTreeMap::new(),
+            arg_settings: BTreeMap::new(),
+            prepare_completed: false,
+            installed_at: 0,
+            discovered_local: false,
+            pe_info: PeInfo::default(),
+            available_exes: vec!["halo2_recomp.exe".into(), "halo2_import.exe".into()],
+            manifest: Some(manifest),
+        };
+
+        let notes = auto_link_game_inputs_with_progress(&mut game, Some(&iso), None, |_, _, _| true).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(game.input_paths.contains_key("game"));
+        assert!(!game.input_paths.contains_key("dlc1"), "optional dlc1 must never be auto-filled with base game ISO");
+
+        let (_, _, prep_args, _) = game.resolve_prepare_plan().unwrap();
+        let prep_args = prep_args.unwrap();
+        assert!(prep_args.contains("--game="));
+        assert!(!prep_args.contains("--mappack="), "missing optional dlc1 arg must be omitted: {prep_args}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
