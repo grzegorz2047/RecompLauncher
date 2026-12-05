@@ -664,26 +664,13 @@ pub fn is_pw_debug_env_key(key: &str) -> bool {
 /// `[debug] env =` prefix whitelist.
 #[cfg(windows)]
 fn persist_wine_user_env(pairs: &[(&str, &str)]) {
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegFlushKey, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyW, RegFlushKey, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
     };
     let subkey: Vec<u16> = "Environment\0".encode_utf16().collect();
     let mut hkey: HKEY = null_mut();
-    let rc = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            null(),
-            &mut hkey,
-            null_mut(),
-        )
-    };
+    let rc = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut hkey) };
     if rc != 0 || hkey.is_null() {
         return;
     }
