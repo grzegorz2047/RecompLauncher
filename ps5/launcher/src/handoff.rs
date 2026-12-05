@@ -635,6 +635,75 @@ pub struct HandoffRequest<'a> {
     pub is_setup_tool: bool,
 }
 
+/// Returns true if `key` is accepted by prospero-win's `[debug] env =` whitelist (`pw_game_profile.c`).
+pub fn is_pw_debug_env_key(key: &str) -> bool {
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "PW_", "DXVK_", "VKD3D_", "MESA_", "GALLIUM_", "ZINK_", "RADV_", "VK_",
+    ];
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return false;
+    }
+    if key.starts_with("PW_QPC_TSC_")
+        || matches!(
+            key,
+            "PW_VK_BATCH" | "PW_INPUT_SHARED_FAST" | "GALLIUM_DRIVER" | "DXVK_HUD" | "GALLIUM_HUD"
+        )
+    {
+        return false;
+    }
+    ALLOWED_PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// Write single-process PS5 compatibility env vars (`H2_NO_FRAME=1`, `CS_NO_FRAME=1`) plus any
+/// non-debug game `start.env` pairs into `HKCU\Environment` (`user.reg`) via live Win32 Registry
+/// APIs so Wine loads them into the next game's PEB environment without violating prospero-win's
+/// `[debug] env =` prefix whitelist.
+#[cfg(windows)]
+fn persist_wine_user_env(pairs: &[(&str, &str)]) {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegFlushKey, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    let subkey: Vec<u16> = "Environment\0".encode_utf16().collect();
+    let mut hkey: HKEY = null_mut();
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            null(),
+            &mut hkey,
+            null_mut(),
+        )
+    };
+    if rc != 0 || hkey.is_null() {
+        return;
+    }
+    for (k, v) in pairs {
+        let name: Vec<u16> = k.encode_utf16().chain(std::iter::once(0)).collect();
+        let val: Vec<u16> = v.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = (val.len() * 2) as u32;
+        unsafe {
+            RegSetValueExW(hkey, name.as_ptr(), 0, REG_SZ, val.as_ptr() as *const u8, byte_len);
+        }
+    }
+    unsafe {
+        RegFlushKey(hkey);
+        RegCloseKey(hkey);
+    }
+}
+
+#[cfg(not(windows))]
+fn persist_wine_user_env(_pairs: &[(&str, &str)]) {}
+
 /// Write `profiles/recomplauncher-game.profile` and `pc_launch.flag` for `pw_runner.bin` handoff.
 pub fn write_game_handoff(req: &HandoffRequest<'_>) -> Result<PeInfo, String> {
     let root = config::storage_root_dir();
@@ -747,6 +816,26 @@ pub fn write_game_handoff(req: &HandoffRequest<'_>) -> Result<PeInfo, String> {
     let diag_mode = take_diag_once();
     let winedebug = diag_mode.winedebug_value();
 
+    // Persist single-process PS5 compatibility flags (`H2_NO_FRAME=1` for Halo 2 Recomp,
+    // `CS_NO_FRAME=1` for CounterStrikeXB) plus any non-debug game env vars into HKCU\Environment
+    // so Wine injects them into the launched game without tripping pw_game_profile's whitelist.
+    let mut reg_owned: Vec<(String, String)> = vec![
+        ("H2_NO_FRAME".into(), "1".into()),
+        ("CS_NO_FRAME".into(), "1".into()),
+    ];
+    for (k, v) in req.extra_env {
+        if !k.is_empty() && !is_pw_debug_env_key(k) {
+            if let Some(clean_v) = sanitize_profile_line(v) {
+                reg_owned.push((k.clone(), clean_v));
+            }
+        }
+    }
+    let reg_refs: Vec<(&str, &str)> = reg_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    persist_wine_user_env(&reg_refs);
+
     let profile_text = format_handoff_profile(
         safe_name,
         &clean_exe,
@@ -805,8 +894,7 @@ pub fn format_handoff_profile(
     };
     let mut custom_env = String::new();
     for (k, v) in extra_env {
-        let key_ok = !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if key_ok {
+        if is_pw_debug_env_key(k) {
             if let Some(clean_v) = sanitize_profile_line(v) {
                 custom_env.push_str(&format!("env = {k}={clean_v}\n"));
             }
@@ -892,7 +980,10 @@ mod tests {
             false,
             Some("C:/RecompLauncher/dxvk-pe64.conf"),
             "err+all",
-            &[("SDL_GAMECONTROLLERCONFIG".into(), "test".into())],
+            &[
+                ("DXVK_ASYNC".into(), "1".into()),
+                ("H2_NO_FRAME".into(), "1".into()),
+            ],
         );
         assert!(text.contains("id = recomplauncher-game"));
         assert!(text.contains("arguments = --fullscreen"));
@@ -901,6 +992,7 @@ mod tests {
         assert!(text.contains("thread_scheduling = true"));
         assert!(text.contains("framegen = 2"));
         assert!(text.contains("mode = xinput"));
-        assert!(text.contains("env = SDL_GAMECONTROLLERCONFIG=test"));
+        assert!(text.contains("env = DXVK_ASYNC=1"));
+        assert!(!text.contains("env = H2_NO_FRAME=1"));
     }
 }

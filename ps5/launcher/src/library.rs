@@ -129,8 +129,20 @@ impl InstalledGame {
         {
             return true;
         }
-        // Bundled Zig/C++ compiler toolchain inside an unverified archive (e.g. Arceuszada, SavageWindRecomp)
-        if dir.join("zig").is_dir() && !self.is_prepare_done() {
+        // Bundled Zig/C++ compiler toolchain or CMake source repository inside an unverified archive
+        // (e.g. Arceuszada, SavageWindRecomp, gta-vcs-recomp VCSLauncher.exe)
+        if (dir.join("zig").is_dir() || (dir.join("CMakeLists.txt").is_file() && dir.join("src").is_dir()))
+            && !self.is_prepare_done()
+        {
+            return true;
+        }
+        // Unmanifested CMake source repos have no `prepare` step (so `is_prepare_done()` is true),
+        // yet ship `CMakeLists.txt` + `src/` + a Python/CMake `*Launcher.exe` builder!
+        if dir.join("CMakeLists.txt").is_file()
+            && dir.join("src").is_dir()
+            && (dir.join("python").is_dir() || exe_base.contains("launcher"))
+            && self.find_built_ps2_runner().is_none()
+        {
             return true;
         }
         if let Some(prep) = self.prepare_step() {
