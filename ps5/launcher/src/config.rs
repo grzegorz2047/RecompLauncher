@@ -454,7 +454,8 @@ pub fn request_app_restart() -> io::Result<()> {
     fs::write(root.join("restart.flag"), "1\n")
 }
 
-/// Reads and deletes `last_exit.txt` left by `pw_runner.bin` when a launched recomp exits within 10s.
+/// Reads and deletes `last_exit.txt` left by `pw_runner.bin` when a launched recomp exits within 10s,
+/// enriching the banner with any clear error line found in the latest `session-*.log`.
 pub fn take_last_exit_banner() -> Option<String> {
     let path = storage_root_dir().join("last_exit.txt");
     let raw = fs::read_to_string(&path).ok()?;
@@ -473,9 +474,52 @@ pub fn take_last_exit_banner() -> Option<String> {
     if game.is_empty() {
         return None;
     }
-    Some(format!(
-        "{game} exited after {duration}s. Check Easy Setup files, controller preset, or enable Crash Trace."
-    ))
+    if let Some(hint) = read_latest_session_error_hint() {
+        Some(format!("{game} exited after {duration}s: {hint}"))
+    } else {
+        Some(format!(
+            "{game} exited after {duration}s. Open Setup Wizard / Game Options (Triangle) or try another Graphics API."
+        ))
+    }
+}
+
+/// Inspect the newest `logs/session-*.log` for a concise, human-readable root-cause hint.
+pub fn read_latest_session_error_hint() -> Option<String> {
+    let logs_dir = storage_root_dir().join("logs");
+    let rd = fs::read_dir(&logs_dir).ok()?;
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("session-") || !name.ends_with(".log") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(mtime) = meta.modified() {
+                if newest.as_ref().is_none_or(|(best, _)| mtime > *best) {
+                    newest = Some((mtime, p));
+                }
+            }
+        }
+    }
+    let (_, log_path) = newest?;
+    let text = fs::read_to_string(&log_path).ok()?;
+    for line in text.lines().rev() {
+        let t = line.trim();
+        let low = t.to_ascii_lowercase();
+        if low.contains("needs building") {
+            return Some("This title needs to be compiled on PC first (ps2x_build).".into());
+        }
+        if low.contains("module not found") || low.contains("import_dll") {
+            let short: String = t.chars().take(120).collect();
+            return Some(format!("Missing DLL: {short}"));
+        }
+        if low.contains("cannot find") || low.contains("failed to open") || low.contains("rom not found") {
+            let short: String = t.chars().take(120).collect();
+            return Some(short);
+        }
+    }
+    None
 }
 
 pub fn clear_shader_cache() -> (usize, u64) {

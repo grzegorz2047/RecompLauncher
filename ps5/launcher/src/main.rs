@@ -3,6 +3,8 @@
 mod art;
 mod catalog;
 mod config;
+mod disc;
+mod game_settings;
 mod handoff;
 mod i18n;
 mod install;

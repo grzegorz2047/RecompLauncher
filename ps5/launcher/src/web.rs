@@ -353,6 +353,9 @@ fn handle_connection(
                     "arch": g.pe_info.arch_badge(),
                     "api": g.pe_info.api_badge(),
                     "needs_setup": g.needs_setup(),
+                    "needs_prepare": g.needs_prepare(),
+                    "needs_pc_build": g.needs_pc_build(),
+                    "settings_count": g.game_settings_count(),
                     "inputs": g.setup_inputs().iter().map(|i| serde_json::json!({
                         "id": i.id,
                         "label": i.label,
@@ -406,6 +409,8 @@ fn handle_connection(
                         "blurb": a.blurb,
                         "needs": a.needs,
                         "downloads": a.downloads,
+                        "ps5_ready": a.ps5_compat() == crate::catalog::Ps5Compat::Ps5Ready,
+                        "requires_copy": a.requires_original_copy(),
                     })
                 })
                 .collect();

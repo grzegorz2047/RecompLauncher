@@ -17,6 +17,52 @@ use crate::config;
 pub const CATALOG_BASE: &str = "https://recomplauncher.com";
 pub const PC_CATALOG_URL: &str = "https://recomplauncher.com/pc-catalog.json";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ps5Compat {
+    /// Runs 100% on PS5 (prebuilt .exe, optional pure-Rust disc unpack, or single-exe prepare tool).
+    Ps5Ready,
+    /// Requires external multi-process PC build/script (e.g. `ps2x_build.exe` C++ compiler, `.bat`/`.cmd`, `python.exe`).
+    NeedsPcSetup,
+}
+
+/// Returns true if a manifest `program` candidate list contains at least one native Windows `.exe`
+/// that can execute inside PS5's single-process Wine runtime (no C++ source compiler, batch script, or Python wrapper).
+pub fn is_ps5_runnable_programs(candidates: &[String]) -> bool {
+    if candidates.is_empty() {
+        return true;
+    }
+    candidates.iter().any(|raw| is_single_process_win_exe(raw))
+}
+
+fn is_single_process_win_exe(raw: &str) -> bool {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return false;
+    }
+    if base.contains("ps2x_build")
+        || base.starts_with("python")
+        || matches!(
+            base.as_str(),
+            "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+                | "bash" | "sh" | "cmake" | "cmake.exe" | "ninja" | "ninja.exe"
+                | "make" | "make.exe" | "msbuild" | "msbuild.exe" | "docker" | "docker.exe"
+        )
+    {
+        return false;
+    }
+    for bad_ext in [".bat", ".cmd", ".ps1", ".sh", ".py", ".appimage", ".app", ".command"] {
+        if base.ends_with(bad_ext) {
+            return false;
+        }
+    }
+    base.ends_with(".exe") || !base.contains('.')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CatalogApp {
     pub id: String,
@@ -166,6 +212,66 @@ impl CatalogApp {
         } else {
             "Other"
         }
+    }
+
+    /// Classify whether this catalog title can be installed & set up 100% on PS5 without a PC.
+    pub fn ps5_compat(&self) -> Ps5Compat {
+        let Some(launcher) = &self.launcher else {
+            return Ps5Compat::Ps5Ready;
+        };
+        if let Some(prep_progs) = extract_program_list(launcher.get("prepare")) {
+            if !prep_progs.is_empty() && !is_ps5_runnable_programs(&prep_progs) {
+                return Ps5Compat::NeedsPcSetup;
+            }
+        }
+        if let Some(start_progs) = extract_program_list(launcher.get("start")) {
+            if !start_progs.is_empty() && !is_ps5_runnable_programs(&start_progs) {
+                return Ps5Compat::NeedsPcSetup;
+            }
+        }
+        Ps5Compat::Ps5Ready
+    }
+
+    /// True if the embedded manifest declares required user game files (ROM/ISO/folder).
+    pub fn requires_original_copy(&self) -> bool {
+        let Some(launcher) = &self.launcher else {
+            return false;
+        };
+        if launcher.get("game").is_some_and(|v| !v.is_null()) {
+            return true;
+        }
+        if let Some(arr) = launcher.get("inputs").and_then(Value::as_array) {
+            return arr
+                .iter()
+                .any(|inp| !inp.get("optional").and_then(Value::as_bool).unwrap_or(false));
+        }
+        false
+    }
+
+    /// Number of visual settings declared in the embedded `recomplauncher.json` manifest.
+    pub fn manifest_settings_count(&self) -> usize {
+        self.launcher
+            .as_ref()
+            .and_then(|l| l.get("settings"))
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0)
+    }
+}
+
+fn extract_program_list(section: Option<&Value>) -> Option<Vec<String>> {
+    let prog = section?.get("program")?;
+    if let Some(arr) = prog.as_array() {
+        Some(
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        )
+    } else if let Some(s) = prog.as_str() {
+        Some(vec![s.to_owned()])
+    } else {
+        None
     }
 }
 
@@ -692,5 +798,46 @@ mod tests {
     fn wildcard_matching_is_case_insensitive() {
         assert!(wildcard_match("StarFox*-Win*.zip", "starfox64-v2-win64.ZIP"));
         assert!(!wildcard_match("*-Linux.tar.gz", "Game-Win64.zip"));
+    }
+
+    #[test]
+    fn ps5_compat_distinguishes_standalone_single_exe_prepare_and_pc_builders() {
+        let mut standalone = CatalogApp::default();
+        assert_eq!(standalone.ps5_compat(), Ps5Compat::Ps5Ready);
+
+        let mut single_exe_prep = CatalogApp::default();
+        single_exe_prep.launcher = Some(serde_json::json!({
+            "prepare": { "program": ["reblue.AppImage", "reblue.exe"], "args": ["--prepare-content"] },
+            "start": { "program": ["reblue.exe"] }
+        }));
+        assert_eq!(single_exe_prep.ps5_compat(), Ps5Compat::Ps5Ready);
+
+        let mut ps2x = CatalogApp::default();
+        ps2x.launcher = Some(serde_json::json!({
+            "prepare": { "program": ["ps2x_build.exe"], "args": ["--prepare"] },
+            "start": { "program": ["ps2x_build.exe"] }
+        }));
+        assert_eq!(ps2x.ps5_compat(), Ps5Compat::NeedsPcSetup);
+
+        let mut bat_prep = CatalogApp::default();
+        bat_prep.launcher = Some(serde_json::json!({
+            "prepare": { "program": ["extract.bat"] },
+            "start": { "program": ["game.exe"] }
+        }));
+        assert_eq!(bat_prep.ps5_compat(), Ps5Compat::NeedsPcSetup);
+
+        let mut py_prep = CatalogApp::default();
+        py_prep.launcher = Some(serde_json::json!({
+            "prepare": { "program": ["python.exe"], "args": ["extract.py"] },
+            "start": { "program": ["game.exe"] }
+        }));
+        assert_eq!(py_prep.ps5_compat(), Ps5Compat::NeedsPcSetup);
+
+        standalone.launcher = Some(serde_json::json!({
+            "game": { "kind": "iso" },
+            "settings": [{ "id": "fps", "label": "60 FPS" }]
+        }));
+        assert!(standalone.requires_original_copy());
+        assert_eq!(standalone.manifest_settings_count(), 1);
     }
 }

@@ -222,13 +222,15 @@ fn run_install_pipeline(
         cover_file: String::new(),
         needs: app.needs.clone(),
         input_paths: Default::default(),
+        arg_settings: Default::default(),
+        prepare_completed: false,
         installed_at: library::unix_now(),
         discovered_local: false,
         pe_info: PeInfo::default(),
         available_exes: exes,
         manifest,
     };
-    library::upsert_installed_game(installed).map_err(|e| format!("Save DB failed: {e}"))?;
+    library::upsert_from_installer(installed).map_err(|e| format!("Save DB failed: {e}"))?;
     Ok(dl.version)
 }
 

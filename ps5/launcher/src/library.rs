@@ -47,6 +47,10 @@ pub struct InstalledGame {
     #[serde(default)]
     pub input_paths: BTreeMap<String, String>,
     #[serde(default)]
+    pub arg_settings: BTreeMap<String, String>,
+    #[serde(default)]
+    pub prepare_completed: bool,
+    #[serde(default)]
     pub installed_at: u64,
     #[serde(skip)]
     pub discovered_local: bool,
@@ -89,17 +93,19 @@ impl InstalledGame {
                 into: ".".into(),
                 name: String::new(),
                 destination: String::new(),
+                extract: String::new(),
                 accepts_folder: true,
                 extensions: Vec::new(),
                 known_crc32: Vec::new(),
+                check: ManifestCheck::default(),
             }];
         }
         Vec::new()
     }
 
-    /// True when this recompilation ships a source compiler wrapper (e.g. `ps2x_build.exe`) that
-    /// requires spawning CMake/Clang/Ninja child processes (`CreateProcessW` is disabled on PS5),
-    /// and no prebuilt runner executable (`ps2EntryRunner.exe`) is present yet.
+    /// True when this recompilation requires an external multi-process PC build/script
+    /// (e.g. `ps2x_build.exe`, `.bat`/`.cmd`, `python.exe`) that cannot run in single-process PS5 Wine,
+    /// and no prebuilt runner executable is ready yet.
     pub fn needs_pc_build(&self) -> bool {
         let exe_low = self.executable_rel.to_ascii_lowercase();
         let is_ps2x_builder = exe_low.ends_with("ps2x_build.exe")
@@ -108,10 +114,79 @@ impl InstalledGame {
                 .as_ref()
                 .and_then(|m| m.prepare.as_ref())
                 .is_some_and(|p| p.program.iter().any(|n| n.to_ascii_lowercase().contains("ps2x_build")));
-        if !is_ps2x_builder {
+        if is_ps2x_builder {
+            return self.find_built_ps2_runner().is_none();
+        }
+        if let Some(prep) = self.prepare_step() {
+            if !prep.program.is_empty()
+                && !crate::catalog::is_ps5_runnable_programs(&prep.program)
+                && !self.is_prepare_done()
+            {
+                return true;
+            }
+        }
+        if let Some(start) = self.manifest.as_ref().and_then(|m| m.start.as_ref()) {
+            if !start.program.is_empty()
+                && !crate::catalog::is_ps5_runnable_programs(&start.program)
+                && self.find_built_ps2_runner().is_none()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if the manifest's `prepare` step has already completed (either explicitly marked or all `done` outputs exist).
+    pub fn is_prepare_done(&self) -> bool {
+        let Some(prep) = self.prepare_step() else {
+            return true;
+        };
+        if !prep.done.is_empty() {
+            let dir = Path::new(&self.install_dir);
+            let all_exist = prep.done.iter().all(|raw| {
+                let expanded = expand_tokens(raw, dir, &self.input_paths);
+                let p = PathBuf::from(&expanded);
+                if p.is_absolute() {
+                    p.exists()
+                } else {
+                    dir.join(p).exists()
+                }
+            });
+            if all_exist {
+                return true;
+            }
+        }
+        self.prepare_completed
+    }
+
+    /// True if this game has a PS5-compatible single-exe `prepare` step ready to run now.
+    pub fn needs_prepare(&self) -> bool {
+        let Some(prep) = self.prepare_step() else {
+            return false;
+        };
+        if prep.program.is_empty() || !crate::catalog::is_ps5_runnable_programs(&prep.program) {
             return false;
         }
-        self.find_built_ps2_runner().is_none()
+        !self.needs_pc_build() && !self.needs_setup() && !self.is_prepare_done()
+    }
+
+    /// Number of visual game settings declared in this game's `recomplauncher.json`.
+    pub fn game_settings_count(&self) -> usize {
+        crate::game_settings::load_game_setting_rows(self).len()
+    }
+
+    /// Build a storage auto-scan matching specification for a `SetupInput`.
+    pub fn match_spec_for(&self, input: &SetupInput) -> crate::disc::MatchSpec {
+        crate::disc::MatchSpec {
+            game_name: self.name.clone(),
+            extensions: input.extensions.clone(),
+            accepts_folder: input.accepts_folder,
+            check_file: input.check.file.clone(),
+            check_iso9660: input.check.iso9660.clone(),
+            check_xdvdfs: input.check.xdvdfs.clone(),
+            check_ids: input.check.ids.clone(),
+            check_n64_id: input.check.n64_id.clone(),
+        }
     }
 
     /// Locate a PC-compiled `ps2EntryRunner.exe` inside a `ps2x_build` project folder so PS5 can
@@ -174,8 +249,9 @@ impl InstalledGame {
     }
 
     /// Resolve launch executable, working directory, arguments, and environment from `recomplauncher.json`
-    /// plus user overrides.
+    /// plus user overrides. Applies pre-launch INI/JSON/TOML config rules automatically.
     pub fn resolve_launch_plan(&self) -> (PathBuf, PathBuf, Option<String>, Vec<(String, String)>) {
+        crate::game_settings::apply_prelaunch_configs(self);
         let dir = PathBuf::from(&self.install_dir);
 
         // If a PC-compiled ps2EntryRunner.exe exists, launch it directly (bypassing ps2x_build.exe
@@ -193,6 +269,9 @@ impl InstalledGame {
                         }
                     }
                 }
+            }
+            for flag in crate::game_settings::collect_arg_setting_flags(self) {
+                args_parts.push(quote_arg(&flag));
             }
             if !self.custom_args.trim().is_empty() {
                 args_parts.push(self.custom_args.trim().to_owned());
@@ -228,6 +307,9 @@ impl InstalledGame {
                     env_pairs.push((k.clone(), filled));
                 }
             }
+        }
+        for flag in crate::game_settings::collect_arg_setting_flags(self) {
+            args_parts.push(quote_arg(&flag));
         }
         if !self.custom_args.trim().is_empty() {
             args_parts.push(self.custom_args.trim().to_owned());
@@ -288,9 +370,11 @@ pub struct SetupInput {
     pub into: String,
     pub name: String,
     pub destination: String,
+    pub extract: String,
     pub accepts_folder: bool,
     pub extensions: Vec<String>,
     pub known_crc32: Vec<String>,
+    pub check: ManifestCheck,
 }
 
 // ---- recomplauncher.json lightweight manifest model ------------------------
@@ -307,6 +391,10 @@ pub struct RecompManifest {
     pub inputs: Vec<ManifestInput>,
     #[serde(default)]
     pub saves: Vec<String>,
+    #[serde(default)]
+    pub config: Vec<crate::game_settings::ManifestConfig>,
+    #[serde(default)]
+    pub settings: Vec<crate::game_settings::ManifestSetting>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -329,8 +417,37 @@ pub struct ManifestPrepare {
     pub args: Vec<String>,
     #[serde(default)]
     pub label: String,
+    #[serde(default, deserialize_with = "paths_lenient")]
+    pub done: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+}
+
+fn paths_lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(match v {
+        Value::String(s) if !s.trim().is_empty() => vec![s],
+        Value::Array(l) => l
+            .into_iter()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .filter(|x| !x.trim().is_empty())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManifestCheck {
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub iso9660: String,
+    #[serde(default)]
+    pub xdvdfs: String,
+    #[serde(default)]
+    pub n64_id: String,
+    #[serde(default)]
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -343,6 +460,12 @@ pub struct ManifestGame {
     pub into: String,
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub extract: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub check: ManifestCheck,
     #[serde(default)]
     pub dumps: Vec<ManifestDump>,
 }
@@ -363,6 +486,10 @@ pub struct ManifestInput {
     pub name: String,
     #[serde(default)]
     pub destination: String,
+    #[serde(default)]
+    pub extract: String,
+    #[serde(default)]
+    pub check: ManifestCheck,
     #[serde(default)]
     pub formats: Vec<ManifestFormat>,
     #[serde(default)]
@@ -411,9 +538,11 @@ impl RecompManifest {
                 into: inp.into.clone(),
                 name: inp.name.clone(),
                 destination: inp.destination.clone(),
+                extract: inp.extract.clone(),
                 accepts_folder,
                 extensions,
                 known_crc32,
+                check: inp.check.clone(),
             });
         }
         if out.is_empty() {
@@ -425,6 +554,15 @@ impl RecompManifest {
                     .map(|d| d.crc32.trim().to_ascii_lowercase())
                     .filter(|c| !c.is_empty())
                     .collect();
+                let mut exts: Vec<String> = g
+                    .extensions
+                    .iter()
+                    .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+                    .collect();
+                if exts.is_empty() && matches!(g.kind.as_str(), "iso" | "iso_or_folder") {
+                    exts.push("iso".into());
+                    exts.push("xiso".into());
+                }
                 out.push(SetupInput {
                     id: "game".into(),
                     label: if g.label.is_empty() { "Original Game File / ROM".into() } else { g.label.clone() },
@@ -433,9 +571,11 @@ impl RecompManifest {
                     into: g.into.clone(),
                     name: g.name.clone(),
                     destination: String::new(),
+                    extract: g.extract.clone(),
                     accepts_folder,
-                    extensions: Vec::new(),
+                    extensions: exts,
                     known_crc32,
+                    check: g.check.clone(),
                 });
             }
         }
@@ -485,20 +625,36 @@ pub fn save_installed_db(games: &[InstalledGame]) -> io::Result<()> {
     fs::rename(&tmp, &path)
 }
 
+/// Persist an updated `InstalledGame` record verbatim (preserving all caller-modified user settings).
 pub fn upsert_installed_game(entry: InstalledGame) -> io::Result<()> {
     let mut db = load_installed_db();
     if let Some(existing) = db.iter_mut().find(|g| g.id.eq_ignore_ascii_case(&entry.id)) {
-        // Preserve user settings across updates!
+        *existing = entry;
+    } else {
+        db.push(entry);
+    }
+    save_installed_db(&db)
+}
+
+/// Upsert an installed/updated game from the catalog installer, preserving user preferences
+/// (controller preset, graphics override, favorites, custom args, input paths, game args, prepare state).
+pub fn upsert_from_installer(entry: InstalledGame) -> io::Result<()> {
+    let mut db = load_installed_db();
+    if let Some(existing) = db.iter_mut().find(|g| g.id.eq_ignore_ascii_case(&entry.id)) {
         let preserved_input = existing.input_mode;
         let preserved_gfx = existing.graphics_override;
         let preserved_fav = existing.favorite;
         let preserved_args = existing.custom_args.clone();
         let preserved_inputs = existing.input_paths.clone();
+        let preserved_arg_settings = existing.arg_settings.clone();
+        let preserved_prep = existing.prepare_completed;
         *existing = entry;
         existing.input_mode = preserved_input;
         existing.graphics_override = preserved_gfx;
         existing.favorite = preserved_fav;
         existing.custom_args = preserved_args;
+        existing.arg_settings = preserved_arg_settings;
+        existing.prepare_completed = preserved_prep;
         for (k, v) in preserved_inputs {
             existing.input_paths.entry(k).or_insert(v);
         }
@@ -567,6 +723,8 @@ pub fn scan_library(scan_paths: &[String]) -> Vec<InstalledGame> {
                 cover_file,
                 needs: String::new(),
                 input_paths: BTreeMap::new(),
+                arg_settings: BTreeMap::new(),
+                prepare_completed: false,
                 installed_at: 0,
                 discovered_local: true,
                 pe_info: PeInfo::default(),
@@ -679,15 +837,35 @@ fn collect_exes(root: &Path, cur: &Path, depth: usize, out: &mut Vec<(String, i3
     }
 }
 
+/// Locate the best matching Windows executable from a manifest `program` candidate list.
+/// Prefers explicit `.exe` entries over Linux `.AppImage` / macOS `.app` entries.
 pub fn find_program_in(dir: &Path, candidates: &[String]) -> Option<PathBuf> {
+    // Pass 1: explicit Windows `.exe` candidates first
     for raw in candidates {
-        let direct = dir.join(raw);
-        if direct.is_file() {
-            return Some(direct);
+        let low = raw.trim().to_ascii_lowercase();
+        if low.ends_with(".appimage") || low.ends_with(".app") || low.ends_with(".sh") {
+            continue;
+        }
+        if low.ends_with(".exe") {
+            let direct = dir.join(raw);
+            if direct.is_file() {
+                return Some(direct);
+            }
         }
         let exe = dir.join(format!("{raw}.exe"));
         if exe.is_file() {
             return Some(exe);
+        }
+    }
+    // Pass 2: exact fallback (ignoring Linux/macOS binaries)
+    for raw in candidates {
+        let low = raw.trim().to_ascii_lowercase();
+        if low.ends_with(".appimage") || low.ends_with(".app") || low.ends_with(".sh") {
+            continue;
+        }
+        let direct = dir.join(raw);
+        if direct.is_file() {
+            return Some(direct);
         }
     }
     None
@@ -710,9 +888,12 @@ pub struct PlaceOutcome {
     pub destination: PathBuf,
     pub crc32_hex: Option<String>,
     pub crc_verified: Option<bool>,
+    pub unpacked_bytes: Option<u64>,
 }
 
-/// Place a user-picked ROM / ISO / folder into the recomp's expected slot, computing CRC32 when known dumps exist.
+/// Place a user-picked ROM / ISO / folder into the recomp's expected slot.
+/// Automatically unpacks Xbox (`xdvdfs`) / PS2/PSP/PC (`iso9660`) disc images and ZIP archives
+/// in pure Rust when requested by `input.extract`, and verifies CRC32 when known dumps exist.
 pub fn place_setup_input(
     game: &mut InstalledGame,
     input: &SetupInput,
@@ -730,6 +911,32 @@ pub fn place_setup_input(
     } else {
         (None, None)
     };
+
+    // Pure-Rust disc/archive extraction directly on PS5 when manifest specifies `extract`
+    let extract_kind = input.extract.trim().to_ascii_lowercase();
+    if source.is_file() && matches!(extract_kind.as_str(), "iso9660" | "xdvdfs" | "zip") {
+        let dest_dir = if !input.destination.trim().is_empty() {
+            install_dir.join(input.destination.trim())
+        } else if !input.into.trim().is_empty() && input.into.trim() != "." {
+            install_dir.join(input.into.trim())
+        } else {
+            install_dir.clone()
+        };
+        let bytes = if extract_kind == "zip" {
+            crate::install::extract_archive_in_process(source, &dest_dir)?;
+            fs::metadata(source).map(|m| m.len()).unwrap_or(0)
+        } else {
+            crate::disc::unpack_disc_image(source, &extract_kind, &dest_dir)?
+        };
+        game.input_paths
+            .insert(input.id.clone(), dest_dir.to_string_lossy().into_owned());
+        return Ok(PlaceOutcome {
+            destination: dest_dir,
+            crc32_hex,
+            crc_verified,
+            unpacked_bytes: Some(bytes),
+        });
+    }
 
     // Determine target path inside install folder (if manifest asks for placement), else keep reference path.
     let target = if !input.destination.trim().is_empty() {
@@ -757,6 +964,7 @@ pub fn place_setup_input(
             destination: source.to_path_buf(),
             crc32_hex,
             crc_verified,
+            unpacked_bytes: None,
         });
     };
 
@@ -777,6 +985,7 @@ pub fn place_setup_input(
         destination: target,
         crc32_hex,
         crc_verified,
+        unpacked_bytes: None,
     })
 }
 
@@ -999,6 +1208,10 @@ pub fn uninstall_game(game: &InstalledGame, backup_first: bool) -> Result<(), St
 
 // ---- Token expansion helpers -----------------------------------------------
 
+pub fn expand_tokens_pub(raw: &str, install_dir: &Path, inputs: &BTreeMap<String, String>) -> String {
+    expand_tokens(raw, install_dir, inputs)
+}
+
 fn expand_tokens(raw: &str, install_dir: &Path, inputs: &BTreeMap<String, String>) -> String {
     let user_home = PathBuf::from(r"C:\users\prospero");
     let mut out = raw
@@ -1072,6 +1285,8 @@ mod tests {
             cover_file: String::new(),
             needs: String::new(),
             input_paths: BTreeMap::new(),
+            arg_settings: BTreeMap::new(),
+            prepare_completed: false,
             installed_at: 0,
             discovered_local: false,
             pe_info: PeInfo::default(),
